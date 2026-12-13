@@ -14,13 +14,14 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use lsm::compaction::CompactionOptions;
 use lsm::compaction::simple_leveled::SimpleLeveledOptions;
 use lsm::db::Db;
 use lsm::lsm_storage::{LsmStorageOptions, WriteOptions};
+use lsm::resources::{SharedOptions, SharedResources};
 
 /// 告诉子进程数据库所在的目录。
 const DIR_ENV: &str = "LSM_CRASH_CHILD_DIR";
@@ -39,7 +40,6 @@ fn options() -> LsmStorageOptions {
     LsmStorageOptions {
         memtable_size_limit: 2048,
         block_size: 256,
-        block_cache_size: 1 << 20,
         target_sst_size: 2048,
         max_levels: 3,
         compaction: CompactionOptions::SimpleLeveled(SimpleLeveledOptions {
@@ -48,6 +48,14 @@ fn options() -> LsmStorageOptions {
         }),
         enable_wal: true,
     }
+}
+
+/// 只给一个库用的共享资源：1 MB 的块缓存。
+fn resources() -> Arc<SharedResources> {
+    Arc::new(SharedResources::new(SharedOptions {
+        block_cache_size: 1 << 20,
+        ..SharedOptions::default()
+    }))
 }
 
 /// 第 `i` 次写入的 key。
@@ -73,7 +81,7 @@ fn crash_child() {
     };
     let sync = std::env::var(SYNC_ENV).is_ok_and(|value| value == "1");
     let start: u64 = std::env::var(START_ENV).unwrap().parse().unwrap();
-    let db = Db::open(Path::new(&dir), options()).unwrap();
+    let db = Db::open(Path::new(&dir), options(), resources()).unwrap();
     let write_options = WriteOptions { sync };
     let mut stdout = std::io::stdout().lock();
     // 一直写到被杀掉为止。
@@ -149,7 +157,7 @@ fn kill(child: &mut Child) {
 
 /// 打开数据库，检查读到的恰好是前 M 次写入的结果，返回 M；M 至少是 `at_least`。
 fn check_prefix(dir: &Path, at_least: u64) -> u64 {
-    let db = Db::open(dir, options()).unwrap();
+    let db = Db::open(dir, options(), resources()).unwrap();
     // 每个 key 读到的值记着是哪一次写入留下的；被删掉的 key 读不到。
     let mut newest_seen = 0;
     let mut seen = Vec::new();

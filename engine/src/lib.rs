@@ -16,6 +16,8 @@ pub mod lsm_iterator;
 pub mod lsm_storage;
 pub mod manifest;
 pub mod mem_table;
+pub mod resources;
+mod scheduler;
 mod serde_hex;
 pub mod stats;
 pub mod table;

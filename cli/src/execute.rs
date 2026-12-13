@@ -95,7 +95,7 @@ pub fn execute(db: &Db, dir: &Path, command: &Command, out: &mut impl Write) -> 
                     writeln!(out, "L{level} 的 SST：{count}")?;
                 }
             }
-            let (cached_blocks, cached_bytes) = db.block_cache_usage();
+            let (cached_blocks, cached_bytes) = db.resources().block_cache_usage();
             writeln!(out, "块缓存：{cached_blocks} 个块，{cached_bytes} 字节")?;
             let files = files_with_suffix(dir, ".sst")?;
             writeln!(out, "目录里的 SST 文件：{}", files.len())?;
@@ -148,6 +148,8 @@ mod tests {
     use lsm::compaction::CompactionOptions;
     use lsm::compaction::tiered::TieredOptions;
     use lsm::lsm_storage::LsmStorageOptions;
+    use lsm::resources::{SharedOptions, SharedResources};
+    use std::sync::Arc;
 
     /// 收集输出的缓冲区，最多收下 `limit` 字节，再写就返回错误。
     ///
@@ -191,13 +193,16 @@ mod tests {
             let options = LsmStorageOptions {
                 memtable_size_limit,
                 block_size: 256,
-                block_cache_size: 1 << 20,
                 target_sst_size: 4096,
                 max_levels: 3,
                 compaction,
                 enable_wal: true,
             };
-            let db = Db::open(dir.path(), options).unwrap();
+            let resources = Arc::new(SharedResources::new(SharedOptions {
+                block_cache_size: 1 << 20,
+                ..SharedOptions::default()
+            }));
+            let db = Db::open(dir.path(), options, resources).unwrap();
             Self { db, dir }
         }
 

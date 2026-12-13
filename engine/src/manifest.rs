@@ -105,6 +105,8 @@ pub enum Placement {
 /// 打开着的 manifest 文件，只往末尾追加。
 pub struct Manifest {
     file: File,
+    /// 上次追加的磁盘结果不确定；重新恢复之前禁止继续追加。
+    append_failed: bool,
 }
 
 impl Manifest {
@@ -120,7 +122,10 @@ impl Manifest {
         file.write_all(&encode_header())?;
         file.sync_all()?;
         sync_parent_dir(path)?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            append_failed: false,
+        })
     }
 
     /// 打开已有的 manifest，读出全部记录。
@@ -141,7 +146,13 @@ impl Manifest {
             file.set_len(0)?;
             file.write_all(&encode_header())?;
             file.sync_all()?;
-            return Ok((Self { file }, Vec::new()));
+            return Ok((
+                Self {
+                    file,
+                    append_failed: false,
+                },
+                Vec::new(),
+            ));
         }
 
         let (records, valid_len) = decode_records(&buf, HEADER_SIZE)?;
@@ -149,15 +160,40 @@ impl Manifest {
             file.set_len(valid_len as u64)?;
             file.sync_all()?;
         }
-        Ok((Self { file }, records))
+        Ok((
+            Self {
+                file,
+                append_failed: false,
+            },
+            records,
+        ))
     }
 
     /// 在末尾追加一条记录并同步。返回时这条记录已经在磁盘上。
     pub fn append(&mut self, record: &ManifestRecord) -> Result<()> {
         let frame = encode_record(record);
-        self.file.write_all(&frame)?;
-        self.file.sync_all()?;
-        Ok(())
+        self.append_with(|file| {
+            file.write_all(&frame)?;
+            file.sync_all()
+        })
+    }
+
+    /// 执行一次写入与同步。首次出错要保留原始错误，并拒绝该句柄上的后续追加。
+    fn append_with(
+        &mut self,
+        write_and_sync: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> Result<()> {
+        if self.append_failed {
+            return Err(std::io::Error::other("上次追加失败，需要重新打开 MANIFEST").into());
+        }
+
+        match write_and_sync(&mut self.file) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.append_failed = true;
+                Err(error.into())
+            }
+        }
     }
 }
 
@@ -648,6 +684,38 @@ mod tests {
     }
 
     // ---------- 文件：create、append、recover ----------
+
+    // 注入残帧或完整帧后的错误，旧句柄必须拒绝后续追加；重开后按实际文件内容恢复。
+    #[test]
+    fn failed_manifest_append_blocks_until_recovery() {
+        for complete in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(MANIFEST_FILE_NAME);
+            let records = sample_records();
+            let mut manifest = Manifest::create(&path).unwrap();
+            manifest.append(&records[0]).unwrap();
+            let frame = encode_record(&records[1]);
+            let len = if complete {
+                frame.len()
+            } else {
+                frame.len() / 2
+            };
+            let err = manifest
+                .append_with(|file| {
+                    file.write_all(&frame[..len])?;
+                    Err(std::io::Error::other("注入追加错误"))
+                })
+                .unwrap_err();
+            assert!(matches!(err, Error::Io(ref e) if e.to_string() == "注入追加错误"));
+            let before = std::fs::read(&path).unwrap();
+            assert!(manifest.append(&records[2]).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            drop(manifest);
+            let (mut reopened, recovered) = Manifest::recover(&path).unwrap();
+            assert_eq!(recovered, records[..if complete { 2 } else { 1 }]);
+            reopened.append(&records[2]).unwrap();
+        }
+    }
 
     // 新建、追加几条，再打开：读出的记录与写入的相同。
     #[test]

@@ -72,3 +72,21 @@ fn run_within<T: Send + 'static>(
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
+
+/// 测试用的共享资源：1 MB 的块缓存，只给一个库用。
+pub fn test_resources() -> std::sync::Arc<crate::resources::SharedResources> {
+    use crate::resources::{SharedOptions, SharedResources};
+    std::sync::Arc::new(SharedResources::new(SharedOptions {
+        block_cache_size: 1 << 20,
+        ..SharedOptions::default()
+    }))
+}
+
+/// 测试用的共享资源：不用块缓存，每次读块都从文件读。
+pub fn no_cache_resources() -> std::sync::Arc<crate::resources::SharedResources> {
+    use crate::resources::{SharedOptions, SharedResources};
+    std::sync::Arc::new(SharedResources::new(SharedOptions {
+        block_cache_size: 0,
+        ..SharedOptions::default()
+    }))
+}

@@ -77,6 +77,7 @@ use lsm::db::Db;
 use lsm::error::{Error as EngineError, Result as EngineResult};
 use lsm::iterators::StorageIterator;
 use lsm::lsm_storage::{LsmStorageOptions, WriteBatchRecord, WriteOptions};
+use lsm::resources::{SharedOptions, SharedResources};
 use lsm::stats::StatsSnapshot;
 
 use crate::error::{Error, Result};
@@ -95,6 +96,9 @@ pub const REGIONS_DIR: &str = "regions";
 pub struct StoreOptions {
     /// 每个 region 的 `Db` 用的选项。
     pub region_options: LsmStorageOptions,
+    /// 全部 region 共用的资源有多少（现在是块缓存的总容量），不随 region 数变化。
+    /// 元数据库不用它，有自己的一份。
+    pub shared: SharedOptions,
     /// 建库时的切分点：n 个点切出 n + 1 个 region。必须非空、严格递增。
     /// 只在新建时使用，打开已有的库时忽略。
     pub initial_split_keys: Vec<Vec<u8>>,
@@ -250,7 +254,6 @@ impl Region {
     // TODO: 需要一致的引擎状态时（例如定时上报），在 engine 加一个一次读出的方法
     // （如 `Db::usage`），状态里的几项从同一次快照算出。
     pub fn usage(&self) -> RegionUsage {
-        let (block_cache_blocks, block_cache_bytes) = self.db.block_cache_usage();
         RegionUsage {
             meta: self.meta(),
             memtable_bytes: self.db.memtable_bytes(),
@@ -258,8 +261,6 @@ impl Region {
             l0_ssts: self.db.l0_sstable_count(),
             level_ssts: self.db.level_sstable_counts(),
             has_pending_compaction: self.db.has_pending_compaction(),
-            block_cache_blocks,
-            block_cache_bytes,
             stats: self.db.stats(),
         }
     }
@@ -267,7 +268,8 @@ impl Region {
 
 /// 一个 region 某一时刻的资源占用与计数器，由 [`Region::usage`] 读出。
 ///
-/// R02 要把各 region 独占的资源改成共享，这些数字用来对比改动前后。
+/// R02 要把各 region 独占的资源改成共享，这些数字用来对比改动前后。已经共享的资源
+/// （块缓存）不在这里，整个 store 的占用见 [`Store::block_cache_usage`]。
 #[derive(Debug, Clone)]
 pub struct RegionUsage {
     /// 读出时 region 的记录。
@@ -282,10 +284,6 @@ pub struct RegionUsage {
     pub level_ssts: Vec<usize>,
     /// 后台还有没有要做的合并，见 `Db::has_pending_compaction`。
     pub has_pending_compaction: bool,
-    /// 这个 region 的块缓存里有几个块。
-    pub block_cache_blocks: u64,
-    /// 这个 region 的块缓存里的块一共多少字节。
-    pub block_cache_bytes: u64,
     /// 引擎计数器的当前值。
     pub stats: StatsSnapshot,
 }
@@ -343,6 +341,8 @@ fn clip_end<'a>(request_end: Option<&'a [u8]>, region_end: Option<&'a [u8]>) -> 
 /// 一台机器上的一批 region。
 pub struct Store {
     meta_store: MetaStore,
+    /// 全部 region 共用的资源，每个 region 的 `Db` 打开时拿一份指针。
+    resources: Arc<SharedResources>,
     /// 当前的 region 表。锁只保护"当前是哪一张"：读的时候复制出 `Arc` 就放锁，
     /// 之后在这张不会再变的表上查；R03 分裂时建一张新表，拿写锁换上去。
     ///
@@ -365,14 +365,16 @@ impl Store {
         fs::create_dir_all(path.join(REGIONS_DIR)).map_err(EngineError::from)?;
         let meta_store = MetaStore::open(&path.join(META_DIR))?;
         let snapshot = meta_store.load()?;
+        let resources = Arc::new(SharedResources::new(options.shared.clone()));
         let regions = if snapshot.regions.is_empty() {
-            bootstrap(path, &meta_store, &options)?
+            bootstrap(path, &meta_store, &options, &resources)?
         } else {
-            recover(path, &meta_store, snapshot, &options)?
+            recover(path, &meta_store, snapshot, &options, &resources)?
         };
         let table = RegionTable::new(regions);
         Ok(Self {
             meta_store,
+            resources,
             table: RwLock::new(Arc::new(table)),
         })
     }
@@ -426,6 +428,12 @@ impl Store {
         }
         usages.sort_unstable_by_key(|usage| usage.meta.id);
         usages
+    }
+
+    /// 全部 region 共用的块缓存里现在有几个块、一共多少字节，见
+    /// [`SharedResources::block_cache_usage`]。元数据库不用它，不算在内。
+    pub fn block_cache_usage(&self) -> (u64, u64) {
+        self.resources.block_cache_usage()
     }
 
     /// 带检查地读一个 key：按 `ctx.region_id` 找到 region，再交给 [`Region::get`]。
@@ -528,6 +536,7 @@ fn bootstrap(
     root: &Path,
     meta_store: &MetaStore,
     options: &StoreOptions,
+    resources: &Arc<SharedResources>,
 ) -> EngineResult<Vec<Region>> {
     // 先检查切分点，不合法时磁盘上什么都没动。
     let metas = initial_regions(&options.initial_split_keys)?;
@@ -538,7 +547,11 @@ fn bootstrap(
 
     let mut regions = Vec::new();
     for meta in &metas {
-        let db = Db::open(&region_dir(root, meta.id), options.region_options.clone())?;
+        let db = Db::open(
+            &region_dir(root, meta.id),
+            options.region_options.clone(),
+            Arc::clone(resources),
+        )?;
         regions.push(Region::new(meta.clone(), db));
     }
     // 目录先落盘，再写记录：记录在、目录不在的情况就不会出现。
@@ -560,6 +573,7 @@ fn recover(
     meta_store: &MetaStore,
     snapshot: MetaSnapshot,
     options: &StoreOptions,
+    resources: &Arc<SharedResources>,
 ) -> EngineResult<Vec<Region>> {
     // 在打开任何一个 Db 之前就发现记录有问题。
     check_coverage(&snapshot.regions)?;
@@ -586,7 +600,11 @@ fn recover(
         if meta.state != RegionState::Normal {
             continue;
         }
-        let db = open_region(&region_dir(root, meta.id), options.region_options.clone())?;
+        let db = open_region(
+            &region_dir(root, meta.id),
+            options.region_options.clone(),
+            Arc::clone(resources),
+        )?;
         keep.insert(meta.id);
         regions.push(Region::new(meta, db));
     }
@@ -727,7 +745,11 @@ fn remove_orphan_dirs(regions_dir: &Path, keep: &HashSet<RegionId>) -> EngineRes
 /// # Errors
 ///
 /// 目录不存在时返回 [`EngineError::Corruption`]；其余同 `Db::open`。
-fn open_region(dir: &Path, options: LsmStorageOptions) -> EngineResult<Db> {
+fn open_region(
+    dir: &Path,
+    options: LsmStorageOptions,
+    resources: Arc<SharedResources>,
+) -> EngineResult<Db> {
     match fs::metadata(dir) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -738,7 +760,7 @@ fn open_region(dir: &Path, options: LsmStorageOptions) -> EngineResult<Db> {
         }
         Err(error) => return Err(error.into()),
     }
-    Db::open(dir, options)
+    Db::open(dir, options, resources)
 }
 
 /// 删掉一个目录及其中的全部内容；目录本来就不在时什么都不做。
@@ -767,12 +789,12 @@ mod tests {
             region_options: LsmStorageOptions {
                 memtable_size_limit: 4096,
                 block_size: 256,
-                block_cache_size: 0,
                 target_sst_size: 4096,
                 max_levels: 1,
                 compaction: CompactionOptions::NoCompaction,
                 enable_wal: true,
             },
+            shared: SharedOptions::default(),
             initial_split_keys: split_keys.iter().map(|key| key.to_vec()).collect(),
         }
     }
@@ -1295,6 +1317,54 @@ mod tests {
         assert_eq!(usages[0].l0_ssts, 0);
         assert_eq!(usages[0].level_ssts, [0]);
         assert!(!usages[0].has_pending_compaction);
+    }
+
+    // 全部 region 共用一个块缓存：两个 region 各读一个块，store 的缓存里就有两个块；
+    // 元数据库不用它，打开时读元数据不占缓存。
+    #[test]
+    fn regions_share_one_block_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            shared: SharedOptions {
+                block_cache_size: 1 << 20,
+                ..SharedOptions::default()
+            },
+            ..test_options(&[b"m"])
+        };
+        {
+            let store = Store::open(dir.path(), options.clone()).unwrap();
+            store.put(&ctx(1, 1), b"a", b"1").unwrap();
+            store.put(&ctx(2, 1), b"x", b"2").unwrap();
+            // 关闭时把 memtable 写成 SST，重新打开后读的是文件里的块。
+            store.close().unwrap();
+        }
+
+        let store = Store::open(dir.path(), options).unwrap();
+        assert_eq!(
+            store.block_cache_usage(),
+            (0, 0),
+            "元数据库占了 region 的缓存"
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                store.get(&ctx(1, 1), b"a").unwrap(),
+                Some(Bytes::from_static(b"1"))
+            );
+            assert_eq!(
+                store.get(&ctx(2, 1), b"x").unwrap(),
+                Some(Bytes::from_static(b"2"))
+            );
+        }
+
+        let (blocks, bytes) = store.block_cache_usage();
+        assert_eq!(blocks, 2);
+        assert!(bytes > 0);
+        let blocks_read: u64 = store
+            .region_usages()
+            .iter()
+            .map(|usage| usage.stats.blocks_read)
+            .sum();
+        assert_eq!(blocks_read, 2, "第二遍应当命中缓存");
     }
 
     // ---- 写批次 ----

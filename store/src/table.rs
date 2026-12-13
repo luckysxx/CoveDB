@@ -143,6 +143,7 @@ mod tests {
     use lsm::compaction::CompactionOptions;
     use lsm::db::Db;
     use lsm::lsm_storage::LsmStorageOptions;
+    use lsm::resources::{SharedOptions, SharedResources};
 
     use super::*;
     use crate::region::{RegionMeta, RegionState};
@@ -158,7 +159,6 @@ mod tests {
         LsmStorageOptions {
             memtable_size_limit: 4096,
             block_size: 256,
-            block_cache_size: 0,
             target_sst_size: 4096,
             max_levels: 1,
             compaction: CompactionOptions::NoCompaction,
@@ -168,6 +168,7 @@ mod tests {
 
     /// 按 `(ID, 下界, 上界)` 建出 region，每个在 `dir` 下有自己的空 `Db`。
     fn regions(dir: &Path, ranges: &[RegionSpec]) -> Vec<Region> {
+        let resources = Arc::new(SharedResources::new(SharedOptions::default()));
         let mut result = Vec::new();
         for &(id, start, end) in ranges {
             let meta = RegionMeta {
@@ -177,7 +178,12 @@ mod tests {
                 version: 1,
                 state: RegionState::Normal,
             };
-            let db = Db::open(&dir.join(id.to_string()), db_options()).unwrap();
+            let db = Db::open(
+                &dir.join(id.to_string()),
+                db_options(),
+                Arc::clone(&resources),
+            )
+            .unwrap();
             result.push(Region::new(meta, db));
         }
         result

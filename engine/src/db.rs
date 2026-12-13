@@ -1,16 +1,5 @@
-//! 对外的句柄：拥有引擎，以及在后台做 flush 与 compaction 的两个线程。
-//!
-//! `LsmStorage` 只管数据怎么组织，自己不起线程。`Db` 在它外面包一层：
-//!
-//! - 打开时起一个后台 flush 线程，有冻结的 memtable 就把它们写成 SST；
-//!   选项里给了 compaction 的参数时，再起一个后台 compaction 线程，按策略反复合并；
-//! - 写入冻结了一张表时给 flush 线程发 `Wake`，让它立刻开始 flush；
-//! - 关闭时让两个线程停下、等它们结束，再把还在内存里的数据都写成 SST。
-//!
-//! 引擎用 `Arc` 包着，`Db` 和每个后台线程各拿一份指针。
-//!
-//! 后台线程只有两种结束的方式：收到停止的信号，或者发信号的那一头没了。
-//! 它们由 `Db` 启动，也由 `Db` 负责叫停并等它们结束。
+//! Db 在恢复和冻结后向共享 flush 池提交本 region 的登记。关闭时只等待本 region。
+//! 开启自动合并的 Db 仍有独立的 compaction 线程。
 
 use std::ops::Bound;
 use std::path::Path;
@@ -23,14 +12,18 @@ use bytes::Bytes;
 
 use crate::compaction::CompactionOptions;
 use crate::error::Result;
+#[cfg(test)]
+use crate::lsm_storage::FlushStage;
+use crate::lsm_storage::{FlushAction, FlushFailure};
 use crate::lsm_storage::{
     LsmStorage, LsmStorageOptions, ScanIterator, WriteBatchRecord, WriteOptions,
 };
+use crate::resources::SharedResources;
+use crate::scheduler::{RegionTaskRegistration, Scheduler, TaskOutcome};
 use crate::stats::StatsSnapshot;
 
-/// flush 线程等信号的最长时间。等满这么久还没有信号，它也会检查一次有没有冻结的
-/// memtable，有就写成 SST。
-const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+/// 后台 flush 首次失败后的重试间隔。
+const FLUSH_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 /// compaction 线程两次检查之间等待的时间。没有人叫醒它，它就每隔这么久看一次
 /// 要不要合并。
@@ -39,58 +32,75 @@ const COMPACTION_INTERVAL: Duration = Duration::from_millis(50);
 /// 发给后台线程（flush 或 compaction）的信号。
 enum Signal {
     /// 有活要干，立刻检查一次，不必等到下一次自己醒来。
-    /// 写入冻结了一张 memtable 时发给 flush 线程。
+    /// 测试用它主动唤醒 compaction 线程。
+    #[cfg(test)]
     Wake,
     /// 关闭或释放 `Db` 时发出。线程收到后不再开始新的工作，函数返回，线程结束。
     Stop,
 }
 
 pub struct Db {
-    /// 引擎本身。每个后台线程手里有另一份指向它的指针。
+    /// 引擎本身。
     storage: Arc<LsmStorage>,
-    /// 通道的发送端，用来给 flush 线程发信号。接收端在线程手里。
-    flush_sender: Sender<Signal>,
-    /// flush 线程的把手，等它结束时要用。
-    ///
-    /// 等待会把把手消耗掉，所以放在 `Option` 里：停线程时把它取走，原处留下 `None`。
-    /// 外面套一把锁，是因为取走要修改这个字段，而停线程的方法拿到的只是 `&self`。
-    flush_thread: Mutex<Option<JoinHandle<()>>>,
+    flush: RegionFlush,
     /// 给 compaction 线程发信号的发送端。没有启动 compaction 线程时，接收端已经丢掉，
     /// 往这里发送会失败，不会有任何效果。
     compaction_sender: Sender<Signal>,
-    /// compaction 线程的把手，用法与 `flush_thread` 相同。选项里没有 compaction 的参数时
+    /// compaction 线程的把手，用法与一般线程把手相同。选项里没有 compaction 的参数时
     /// 不启动这个线程，一开始就是 `None`。
     compaction_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Db {
     /// 在 `path` 这个目录里打开数据库，并启动后台线程。
-    pub fn open(path: &Path, options: LsmStorageOptions) -> Result<Self> {
-        Self::open_with_intervals(path, options, FLUSH_INTERVAL, COMPACTION_INTERVAL)
+    ///
+    /// `resources` 是与别的库共用的资源（块缓存与 flush 池），见 [`SharedResources`]。
+    /// 单独使用一个库时，建一份只给它用的：
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use lsm::db::Db;
+    /// # use lsm::lsm_storage::LsmStorageOptions;
+    /// # use lsm::resources::{SharedOptions, SharedResources};
+    /// # fn example(path: &std::path::Path, options: LsmStorageOptions) -> lsm::error::Result<()> {
+    /// let resources = Arc::new(SharedResources::new(SharedOptions {
+    ///     block_cache_size: 64 << 20,
+    ///     ..SharedOptions::default()
+    /// }));
+    /// let db = Db::open(path, options, resources)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn open(
+        path: &Path,
+        options: LsmStorageOptions,
+        resources: Arc<SharedResources>,
+    ) -> Result<Self> {
+        Self::open_with_intervals(
+            path,
+            options,
+            resources,
+            FLUSH_RETRY_INTERVAL,
+            COMPACTION_INTERVAL,
+        )
     }
 
-    /// 与 `open` 相同，只是两个后台线程自己醒来的间隔由调用方给出。测试用它。
+    /// 测试可以分别指定 flush 的首次重试延迟和 compaction 的轮询间隔。
     fn open_with_intervals(
         path: &Path,
         options: LsmStorageOptions,
-        flush_interval: Duration,
+        resources: Arc<SharedResources>,
+        retry_interval: Duration,
         compaction_interval: Duration,
     ) -> Result<Self> {
         // 选项要整个交给引擎，先看清要不要起 compaction 线程。
         let start_compaction_thread =
             !matches!(options.compaction, CompactionOptions::NoCompaction);
-        let storage = Arc::new(LsmStorage::open(path, options)?);
+        let storage = Arc::new(LsmStorage::open(path, options, resources)?);
 
-        // 线程什么时候结束不由这个函数决定，所以它不能借用这里的任何东西，
-        // 要用的都得整个交给它：一份指向引擎的指针，和通道的接收端。
-        // `move` 把这些变量搬进闭包，之后这个函数里就不能再用它们了。
-        let (flush_sender, flush_receiver) = mpsc::channel();
-        let storage_for_flush = Arc::clone(&storage);
-        let flush_thread = thread::Builder::new()
-            // 给线程起名字：panic 的信息和调试器里都会显示它。
-            .name("lsm-flush".to_string())
-            .spawn(move || flush_loop(storage_for_flush, flush_receiver, flush_interval))?;
-
+        let flush = RegionFlush::new(&storage, retry_interval, |error| {
+            eprintln!("后台 flush 失败：{error}")
+        })?;
         let (compaction_sender, compaction_receiver) = mpsc::channel();
         let compaction_thread = if start_compaction_thread {
             let storage_for_compaction = Arc::clone(&storage);
@@ -109,13 +119,14 @@ impl Db {
             None
         };
 
-        Ok(Self {
+        let db = Self {
             storage,
-            flush_sender,
-            flush_thread: Mutex::new(Some(flush_thread)),
+            flush,
             compaction_sender,
             compaction_thread: Mutex::new(compaction_thread),
-        })
+        };
+        notify_recovered_flush(&db.storage, || db.notify_flush());
+        Ok(db)
     }
 
     /// 写入一条记录，用默认的选项（不同步）。key 与 value 都不能为空。
@@ -135,7 +146,7 @@ impl Db {
     pub fn put_opt(&self, key: &[u8], value: &[u8], options: WriteOptions) -> Result<()> {
         let froze = self.storage.put_opt(key, value, options)?;
         if froze {
-            self.wake_flush_thread();
+            self.notify_flush();
         }
         Ok(())
     }
@@ -144,7 +155,7 @@ impl Db {
     pub fn delete_opt(&self, key: &[u8], options: WriteOptions) -> Result<()> {
         let froze = self.storage.delete_opt(key, options)?;
         if froze {
-            self.wake_flush_thread();
+            self.notify_flush();
         }
         Ok(())
     }
@@ -163,7 +174,7 @@ impl Db {
     ) -> Result<()> {
         let froze = self.storage.write_batch_opt(batch, options)?;
         if froze {
-            self.wake_flush_thread();
+            self.notify_flush();
         }
         Ok(())
     }
@@ -225,9 +236,9 @@ impl Db {
         self.storage.force_full_compaction()
     }
 
-    /// 块缓存里现在有几个块、一共多少字节。
-    pub fn block_cache_usage(&self) -> (u64, u64) {
-        self.storage.block_cache_usage()
+    /// 打开时传进来的共享资源，见 [`LsmStorage::resources`]。
+    pub fn resources(&self) -> &Arc<SharedResources> {
+        self.storage.resources()
     }
 
     /// 统计计数器当前的值：写入与 flush 的字节、点查次数、进入的 SST、从文件读出的块。
@@ -252,17 +263,18 @@ impl Db {
             "compaction",
         );
         // 再停 flush：从这里往后，做 flush 的只有当前这个线程。
-        stop_thread(&self.flush_thread, &self.flush_sender, "flush");
+        self.flush.stop_and_wait();
         // 可写的那张表里也有数据，冻结之后才能 flush。
         self.storage.freeze_memtable()?;
         self.storage.flush_all_imm_memtables()
     }
 
-    /// 给 flush 线程发 `Wake`：它收到后把冻结的 memtable 全部写成 SST。
-    fn wake_flush_thread(&self) {
-        // 发送只在接收端已经不存在时失败，也就是后台线程已经结束了。
-        // 那时没有人可叫，什么都不用做。
-        let _ = self.flush_sender.send(Signal::Wake);
+    /// 有冻结表待写时，把本 region 的登记提交给共享 flush 池。
+    ///
+    /// 返回 false 不用处理：已有通知在排队时，那条通知的回调会把届时所有冻结表都写完；
+    /// region 已停止时，`close` 会自己 flush，`Drop` 本来就不保证 flush。
+    fn notify_flush(&self) {
+        self.flush.notify();
     }
 }
 
@@ -277,7 +289,7 @@ impl Drop for Db {
             &self.compaction_sender,
             "compaction",
         );
-        stop_thread(&self.flush_thread, &self.flush_sender, "flush");
+        self.flush.stop_and_wait();
     }
 }
 
@@ -300,34 +312,80 @@ fn stop_thread(thread: &Mutex<Option<JoinHandle<()>>>, sender: &Sender<Signal>, 
     }
 }
 
-/// flush 线程执行的函数：等信号，有冻结的 memtable 就把它们都写成 SST，如此反复。
-///
-/// 每一轮最多等 `interval` 这么久。等到的结果有四种：
-///
-/// - 收到 `Wake`，或者等到超时：把冻结的表都 flush 掉，然后进入下一轮；
-/// - 收到 `Stop`，或者发送端已经不存在：函数返回，线程随之结束。
-///
-/// flush 失败时线程不能跟着结束：把错误打印出来，下一轮再试。
-/// 这一轮没写成的表还留在冻结列表里，数据没有丢。
-fn flush_loop(storage: Arc<LsmStorage>, receiver: Receiver<Signal>, interval: Duration) {
-    loop {
-        // 最多等 `interval` 这么久。这里的 `Ok` 只表示收到了一条信号，`Err` 只表示没收到，
-        // 所以按"接下来做什么"分成两组，而不是按 `Ok` 和 `Err` 分。
-        match receiver.recv_timeout(interval) {
-            Ok(Signal::Wake) | Err(RecvTimeoutError::Timeout) => {}
-            Ok(Signal::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-        }
+/// 一个 region 的 flush 句柄。打开时登记一次，冻结通知与关闭使用同一份登记。
+struct RegionFlush {
+    pool: Arc<Scheduler>,
+    registration: Arc<RegionTaskRegistration>,
+}
 
-        // 失败时线程不结束：没写成的表还在冻结列表里，下一轮再试。
-        if let Err(error) = storage.flush_all_imm_memtables() {
-            eprintln!("后台 flush 失败，下一轮重试：{error}");
+impl RegionFlush {
+    /// 从引擎的共享资源取池，登记本引擎的 flush 回调。回调失败时将错误交给 on_error。
+    fn new(
+        storage: &Arc<LsmStorage>,
+        retry_interval: Duration,
+        on_error: impl Fn(crate::error::Error) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let resources = storage.resources();
+        let pool = resources.flush_pool()?;
+        let flush = flush_callback(storage);
+        let registration = RegionTaskRegistration::with_retry(retry_interval, move || {
+            loop {
+                match flush() {
+                    Ok(()) => return TaskOutcome::Done,
+                    Err(failure) => {
+                        let action = failure.action();
+                        on_error(failure.error);
+                        match action {
+                            FlushAction::Retry => return TaskOutcome::Retry,
+                            FlushAction::Stop => return TaskOutcome::Stop,
+                            FlushAction::Continue => continue,
+                        }
+                    }
+                }
+            }
+        });
+        Ok(RegionFlush {
+            pool: Arc::clone(&pool),
+            registration: Arc::new(registration),
+        })
+    }
+
+    fn notify(&self) -> bool {
+        self.pool.submit(&self.registration)
+    }
+
+    fn stop_and_wait(&self) {
+        self.registration.stop_and_wait();
+    }
+}
+
+/// 为一个 region 建立可重复执行的回调。排队期间只保存弱引用，执行期间持有强引用。
+/// 引擎已释放时返回成功；仍在时把实际 flush 的结果交给调用方。
+fn flush_callback(
+    storage: &Arc<LsmStorage>,
+) -> impl Fn() -> std::result::Result<(), FlushFailure> + Send + Sync + 'static {
+    let weak = Arc::downgrade(storage);
+    move || match weak.upgrade() {
+        Some(storage) => {
+            while storage.imm_memtable_count() > 0 {
+                storage.flush_next()?;
+            }
+            Ok(())
         }
+        None => Ok(()),
+    }
+}
+
+/// 所有可能失败的打开步骤完成后调用。有恢复出的冻结表时，只需通知一次。
+fn notify_recovered_flush(storage: &LsmStorage, notify: impl FnOnce()) {
+    if storage.imm_memtable_count() > 0 {
+        notify();
     }
 }
 
 /// compaction 线程执行的函数：等信号或超时，然后按策略反复合并，直到没有任务，如此反复。
 ///
-/// 每一轮最多等 `interval` 这么久，等到的结果与 `flush_loop` 一样分成两组：
+/// 每一轮最多等 `interval` 这么久，等到的结果分成两组：
 /// `Wake` 或超时就开始合并；`Stop` 或发送端已经不存在就返回。
 ///
 /// 醒来之后反复调用 `compact_once`，直到它返回 `false`（没有任务了）：一次合并之后
@@ -339,7 +397,9 @@ fn flush_loop(storage: Arc<LsmStorage>, receiver: Receiver<Signal>, interval: Du
 fn compaction_loop(storage: Arc<LsmStorage>, receiver: Receiver<Signal>, interval: Duration) {
     loop {
         match receiver.recv_timeout(interval) {
-            Ok(Signal::Wake) | Err(RecvTimeoutError::Timeout) => {}
+            #[cfg(test)]
+            Ok(Signal::Wake) => {}
+            Err(RecvTimeoutError::Timeout) => {}
             Ok(Signal::Stop) | Err(RecvTimeoutError::Disconnected) => return,
         }
 
@@ -355,7 +415,9 @@ fn compaction_loop(storage: Arc<LsmStorage>, receiver: Receiver<Signal>, interva
             }
             // 做完一个任务，看一眼有没有 Stop。没有信号时 `try_recv` 立刻返回 `Empty`，不等。
             match receiver.try_recv() {
-                Ok(Signal::Wake) | Err(TryRecvError::Empty) => {}
+                #[cfg(test)]
+                Ok(Signal::Wake) => {}
+                Err(TryRecvError::Empty) => {}
                 Ok(Signal::Stop) | Err(TryRecvError::Disconnected) => return,
             }
         }
@@ -370,7 +432,7 @@ mod tests {
     use crate::compaction::tiered::TieredOptions;
     use crate::iterators::vec_iterator::{collect_all, expected};
     use crate::table::{FileObject, SsTable, SsTableIterator};
-    use crate::test_util::{run_with_deadline, run_with_slow_deadline, wait_until};
+    use crate::test_util::{run_with_deadline, run_with_slow_deadline, test_resources, wait_until};
 
     /// 长到测试期间不会到点：用它时，后台线程只可能是被信号叫醒的。
     const NEVER: Duration = Duration::from_secs(3600);
@@ -381,7 +443,6 @@ mod tests {
         LsmStorageOptions {
             memtable_size_limit,
             block_size: 64,
-            block_cache_size: 1 << 20,
             target_sst_size: 1024,
             max_levels: 3,
             compaction: CompactionOptions::NoCompaction,
@@ -441,159 +502,205 @@ mod tests {
         records
     }
 
-    // ---------- 后台线程执行的函数 ----------
+    // 同一个 worker 先后替两个 region 落盘，各目录里只有本 region 的记录。
+    #[test]
+    fn flush_callback_writes_the_right_region_on_a_shared_worker() {
+        use crate::scheduler::{RegionTaskRegistration, Scheduler};
+        use crate::test_util::DEADLINE;
 
-    /// 一个正在跑 `flush_loop` 的线程，连同它用的引擎和通道。
-    struct RunningLoop {
-        storage: Arc<LsmStorage>,
-        /// 放在 `Option` 里，测试可以把发送端取走丢掉。
-        sender: Option<Sender<Signal>>,
-        handle: JoinHandle<()>,
-        dir: tempfile::TempDir,
-    }
-
-    impl RunningLoop {
-        /// 引擎不自动冻结；线程自己醒来的间隔是 `interval`。
-        fn start(interval: Duration) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let options = options_with_limit(usize::MAX);
-            let storage = Arc::new(LsmStorage::open(dir.path(), options).unwrap());
-            let (sender, receiver) = mpsc::channel();
-            let storage_for_thread = Arc::clone(&storage);
-            let handle = thread::spawn(move || flush_loop(storage_for_thread, receiver, interval));
-            Self {
-                storage,
-                sender: Some(sender),
-                handle,
-                dir,
+        run_with_deadline("共享 worker 执行真实 flush", || {
+            let scheduler = Scheduler::new(1).unwrap();
+            let (finished, results) = mpsc::channel();
+            let resources = test_resources();
+            let mut regions = Vec::new();
+            for key in ["a", "b"] {
+                let dir = tempfile::tempdir().unwrap();
+                let engine = Arc::new(
+                    LsmStorage::open(
+                        dir.path(),
+                        options_with_limit(usize::MAX),
+                        Arc::clone(&resources),
+                    )
+                    .unwrap(),
+                );
+                engine.put(key.as_bytes(), b"1").unwrap();
+                engine.freeze_memtable().unwrap();
+                engine.put(key.as_bytes(), b"2").unwrap();
+                engine.freeze_memtable().unwrap();
+                let flush = flush_callback(&engine);
+                let finished = finished.clone();
+                let task = Arc::new(RegionTaskRegistration::new(move || {
+                    finished.send(flush()).unwrap()
+                }));
+                assert!(scheduler.submit(&task));
+                regions.push((dir, engine, key));
             }
-        }
-
-        fn send(&self, signal: Signal) {
-            self.sender.as_ref().unwrap().send(signal).unwrap();
-        }
-
-        /// 写入一条记录然后冻结，不通知线程。
-        fn put_and_freeze(&self, key: &str, value: &str) {
-            self.storage.put(key.as_bytes(), value.as_bytes()).unwrap();
-            self.storage.freeze_memtable().unwrap();
-        }
-    }
-
-    impl Drop for RunningLoop {
-        /// 测试结束时让线程停下。只发信号、不等它：线程要是不听停止的信号，
-        /// 等它会让每个测试都卡住，那个错误由专门的测试去报。
-        fn drop(&mut self) {
-            if let Some(sender) = &self.sender {
-                let _ = sender.send(Signal::Stop);
+            for _ in &regions {
+                results.recv_timeout(DEADLINE).unwrap().unwrap();
             }
+            for (dir, engine, key) in regions {
+                assert_eq!(engine.imm_memtable_count(), 0);
+                assert_eq!(
+                    records_in_sst_files(dir.path()),
+                    expected(&[(key, "1"), (key, "2")])
+                );
+            }
+        });
+    }
+
+    // 两个 region 复用同一个池，停止 A 后 B 仍可提交并落盘，A 的冻结表保留。
+    #[test]
+    fn region_flush_stop_is_local_to_one_region() {
+        run_with_deadline("独立停止 region flush", || {
+            let resources = test_resources();
+            let open = |dir: &Path| {
+                Arc::new(
+                    LsmStorage::open(dir, options_with_limit(1), Arc::clone(&resources)).unwrap(),
+                )
+            };
+            let a_dir = tempfile::tempdir().unwrap();
+            let b_dir = tempfile::tempdir().unwrap();
+            let a = open(a_dir.path());
+            let b = open(b_dir.path());
+            let first = RegionFlush::new(&a, NEVER, |err| panic!("{err}")).unwrap();
+            let second = RegionFlush::new(&b, NEVER, |err| panic!("{err}")).unwrap();
+            assert!(Arc::ptr_eq(&first.pool, &resources.flush_pool().unwrap()));
+            assert!(Arc::ptr_eq(&first.pool, &second.pool));
+            assert!(!Arc::ptr_eq(&first.registration, &second.registration));
+            first.stop_and_wait();
+            a.put(b"a", b"1").unwrap();
+            b.put(b"b", b"2").unwrap();
+            assert!(!first.notify());
+            assert!(second.notify());
+            assert!(wait_until(|| b.imm_memtable_count() == 0));
+            second.stop_and_wait();
+            assert_eq!(a.imm_memtable_count(), 1);
+            assert_eq!(records_in_sst_files(b_dir.path()), expected(&[("b", "2")]));
+        });
+    }
+
+    // 任务保存弱引用；SST 写失败时，调用方能收到原始错误。
+    #[test]
+    fn region_flush_forwards_errors_without_owning_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            LsmStorage::open(dir.path(), options_with_limit(1), test_resources()).unwrap(),
+        );
+        let observer = Arc::downgrade(&engine);
+        let (sender, receiver) = mpsc::channel();
+        let handle =
+            RegionFlush::new(&engine, NEVER, move |error| sender.send(error).unwrap()).unwrap();
+        engine.put(b"k", b"v").unwrap();
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        assert!(handle.notify());
+        let error = receiver.recv_timeout(crate::test_util::DEADLINE).unwrap();
+        assert!(matches!(error, crate::error::Error::Io(_)));
+        handle.stop_and_wait();
+        drop(engine);
+        assert!(observer.upgrade().is_none());
+    }
+
+    // 正常打开的两个库共用池；A 关闭后 B 的写入仍通过冻结通知落盘。
+    #[test]
+    fn r02_shared_db_notification() {
+        let resources = test_resources();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let a = Db::open(first.path(), options_with_limit(1), Arc::clone(&resources)).unwrap();
+        let b = Db::open(second.path(), options_with_limit(1), resources).unwrap();
+        assert!(Arc::ptr_eq(&a.flush.pool, &b.flush.pool));
+        a.close().unwrap();
+        b.put(b"k", b"v").unwrap();
+        assert!(wait_until(|| b.l0_sstable_count() == 1));
+        assert_eq!(records_in_sst_files(second.path()), expected(&[("k", "v")]));
+    }
+
+    // 创建 SST 失败时，修复目录后无需新写入就能重试成功。
+    #[test]
+    fn r02_background_retry_after_sst_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let storage =
+            Arc::new(LsmStorage::open(&path, options_with_limit(1), test_resources()).unwrap());
+        let (tx, rx) = mpsc::channel();
+        let flush = RegionFlush::new(&storage, SOON, move |e| tx.send(e).unwrap()).unwrap();
+        let away = dir.path().join("away");
+        std::fs::rename(&path, &away).unwrap();
+        storage.put(b"k", b"v").unwrap();
+        flush.notify();
+        rx.recv_timeout(crate::test_util::DEADLINE).unwrap();
+        std::fs::rename(away, &path).unwrap();
+        assert!(wait_until(|| storage.l0_sstable_count() == 1));
+        flush.stop_and_wait();
+    }
+
+    // 未执行的回调不会保活引擎；引擎释放后执行旧回调可以直接返回。
+    #[test]
+    fn flush_callback_can_outlive_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            LsmStorage::open(dir.path(), options_with_limit(1), test_resources()).unwrap(),
+        );
+        let observer = Arc::downgrade(&engine);
+        let flush = flush_callback(&engine);
+        drop(engine);
+        assert!(observer.upgrade().is_none());
+        flush().unwrap();
+    }
+
+    // SST 无法创建时，回调把 I/O 错误交给调用方，冻结表仍可重做。
+    #[test]
+    fn flush_callback_returns_the_engine_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            LsmStorage::open(dir.path(), options_with_limit(1), test_resources()).unwrap(),
+        );
+        engine.put(b"a", b"1").unwrap();
+        let flush = flush_callback(&engine);
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        assert!(matches!(
+            flush(),
+            Err(FlushFailure {
+                stage: FlushStage::Prepare,
+                error: crate::error::Error::Io(_)
+            })
+        ));
+        assert_eq!(engine.imm_memtable_count(), 1);
+        std::fs::create_dir(dir.path()).unwrap();
+        flush().unwrap();
+        assert_eq!(records_in_sst_files(dir.path()), expected(&[("a", "1")]));
+    }
+
+    // 恢复出多张表也只通知一次，空库不通知；首次通知让重开的 Db 无需新写入即可落盘。
+    #[test]
+    fn recovered_flush_is_notified_once_and_runs_without_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            ..options_with_limit(usize::MAX)
+        };
+        {
+            let engine = LsmStorage::open(dir.path(), options.clone(), test_resources()).unwrap();
+            notify_recovered_flush(&engine, || panic!("空库不应通知"));
+            engine.put(b"a", b"1").unwrap();
+            engine.freeze_memtable().unwrap();
+            engine.put(b"b", b"2").unwrap();
+            engine.sync().unwrap();
         }
-    }
-
-    // 收到 Wake：把冻结的表写成 SST。间隔极长，所以只可能是信号起的作用。
-    #[test]
-    fn loop_flushes_when_woken() {
-        let running = RunningLoop::start(NEVER);
-        running.put_and_freeze("a", "1");
-
-        running.send(Signal::Wake);
-
-        assert!(
-            wait_until(|| running.storage.l0_sstable_count() == 1),
-            "收到 Wake 之后没有 flush"
+        {
+            let engine = LsmStorage::open(dir.path(), options.clone(), test_resources()).unwrap();
+            assert!(engine.imm_memtable_count() >= 2);
+            let mut submitted = 0;
+            notify_recovered_flush(&engine, || submitted += 1);
+            assert_eq!(submitted, 1);
+        }
+        let db =
+            Db::open_with_intervals(dir.path(), options, test_resources(), NEVER, NEVER).unwrap();
+        assert!(wait_until(|| db.imm_memtable_count() == 0));
+        assert_eq!(
+            records_in_sst_files(dir.path()),
+            expected(&[("a", "1"), ("b", "2")])
         );
-        assert_eq!(running.storage.imm_memtable_count(), 0);
-    }
-
-    // 一次 Wake 要把当时所有冻结的表都写完，而不是只写一张。
-    #[test]
-    fn loop_flushes_every_frozen_memtable_on_one_wake() {
-        let running = RunningLoop::start(NEVER);
-        running.put_and_freeze("a", "1");
-        running.put_and_freeze("b", "2");
-        running.put_and_freeze("c", "3");
-
-        running.send(Signal::Wake);
-
-        assert!(
-            wait_until(|| running.storage.imm_memtable_count() == 0),
-            "一次 Wake 之后还有冻结的表没有 flush"
-        );
-        assert_eq!(running.storage.l0_sstable_count(), 3);
-    }
-
-    // 没有人发信号：到了间隔线程自己醒来，照样 flush。
-    #[test]
-    fn loop_flushes_on_timeout_without_any_signal() {
-        let running = RunningLoop::start(SOON);
-
-        running.put_and_freeze("a", "1");
-
-        assert!(
-            wait_until(|| running.storage.l0_sstable_count() == 1),
-            "等到超时之后没有 flush"
-        );
-    }
-
-    // 超时不是结束：线程醒来发现没有活，接着等下一轮。
-    #[test]
-    fn loop_keeps_running_across_timeouts() {
-        let running = RunningLoop::start(SOON);
-
-        // 让它空转若干轮。
-        thread::sleep(SOON * 10);
-        assert!(!running.handle.is_finished(), "线程在超时之后结束了");
-        running.put_and_freeze("a", "1");
-
-        assert!(wait_until(|| running.storage.l0_sstable_count() == 1));
-    }
-
-    // 收到 Stop：函数返回，线程结束。
-    #[test]
-    fn loop_exits_on_stop() {
-        let running = RunningLoop::start(NEVER);
-
-        running.send(Signal::Stop);
-
-        assert!(
-            wait_until(|| running.handle.is_finished()),
-            "收到 Stop 之后线程没有结束"
-        );
-    }
-
-    // 发送端没了（没有人能再发信号）：函数返回，线程结束。
-    #[test]
-    fn loop_exits_when_sender_is_gone() {
-        let mut running = RunningLoop::start(NEVER);
-
-        drop(running.sender.take());
-
-        assert!(
-            wait_until(|| running.handle.is_finished()),
-            "发送端没了之后线程没有结束"
-        );
-    }
-
-    // flush 失败（目录被删掉了）：线程不结束，表还在；目录恢复之后下一轮写成功。
-    #[test]
-    fn loop_survives_flush_error_and_retries() {
-        let running = RunningLoop::start(SOON);
-        std::fs::remove_dir_all(running.dir.path()).unwrap();
-        running.put_and_freeze("a", "1");
-
-        // 让它失败若干轮。
-        thread::sleep(SOON * 10);
-        assert!(!running.handle.is_finished(), "flush 失败之后线程结束了");
-        assert_eq!(running.storage.imm_memtable_count(), 1);
-        assert_eq!(running.storage.l0_sstable_count(), 0);
-
-        std::fs::create_dir(running.dir.path()).unwrap();
-
-        assert!(
-            wait_until(|| running.storage.l0_sstable_count() == 1),
-            "目录恢复之后没有重试成功"
-        );
-        assert_eq!(running.storage.imm_memtable_count(), 0);
     }
 
     // ---------- compaction 线程执行的函数 ----------
@@ -614,7 +721,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut options = options_with_limit(usize::MAX);
             options.compaction = compaction_options();
-            let storage = Arc::new(LsmStorage::open(dir.path(), options).unwrap());
+            let storage =
+                Arc::new(LsmStorage::open(dir.path(), options, test_resources()).unwrap());
             let (sender, receiver) = mpsc::channel();
             let storage_for_thread = Arc::clone(&storage);
             let handle =
@@ -645,7 +753,7 @@ mod tests {
     }
 
     impl Drop for RunningCompaction {
-        /// 测试结束时让线程停下。只发信号、不等它，理由与 `RunningLoop` 相同。
+        /// 测试结束时让线程停下。只发信号，停止时限由专门用例检查。
         fn drop(&mut self) {
             if let Some(sender) = &self.sender {
                 let _ = sender.send(Signal::Stop);
@@ -801,10 +909,17 @@ mod tests {
     }
 
     impl TestDb {
-        fn open(memtable_size_limit: usize, flush_interval: Duration) -> Self {
+        fn open(memtable_size_limit: usize, retry_interval: Duration) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let options = options_with_limit(memtable_size_limit);
-            let db = Db::open_with_intervals(dir.path(), options, flush_interval, SOON).unwrap();
+            let db = Db::open_with_intervals(
+                dir.path(),
+                options,
+                test_resources(),
+                retry_interval,
+                SOON,
+            )
+            .unwrap();
             Self {
                 db: Some(Arc::new(db)),
                 dir,
@@ -831,8 +946,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut options = options_with_limit(memtable_size_limit);
             options.compaction = compaction;
-            let db =
-                Db::open_with_intervals(dir.path(), options, SOON, compaction_interval).unwrap();
+            let db = Db::open_with_intervals(
+                dir.path(),
+                options,
+                test_resources(),
+                SOON,
+                compaction_interval,
+            )
+            .unwrap();
             Self {
                 db: Some(Arc::new(db)),
                 dir,
@@ -1162,7 +1283,8 @@ mod tests {
             assert!(db.drop_db());
             let mut options = options_with_limit(256);
             options.compaction = compaction;
-            let reopened = Db::open_with_intervals(db.dir(), options, NEVER, NEVER).unwrap();
+            let reopened =
+                Db::open_with_intervals(db.dir(), options, test_resources(), NEVER, NEVER).unwrap();
             db.db = Some(Arc::new(reopened));
             assert_eq!(state_ids(&db.storage), ids_before);
             assert_eq!(db.scan_all(), data_before);
@@ -1245,14 +1367,14 @@ mod tests {
         assert_eq!(sst_file_names(db.dir()).len(), 1);
     }
 
-    // 关闭之后后台线程已经结束：它手里那份指向引擎的指针没有了，只剩 Db 自己的一份。
+    // 关闭一个 Db 后，这个 region 的登记拒绝新的 flush 通知。
     #[test]
     fn close_stops_the_flush_thread() {
         let db = TestDb::open(usize::MAX, SOON);
-        assert_eq!(Arc::strong_count(&db.storage), 2);
 
         db.close().unwrap();
 
+        assert!(!db.flush.notify());
         assert_eq!(
             Arc::strong_count(&db.storage),
             1,
@@ -1278,14 +1400,14 @@ mod tests {
         assert_eq!(records_in_sst_files(db.dir()), expected(&[("a", "1")]));
     }
 
-    // 有 compaction 线程时，关闭把两个后台线程都停下：只剩 Db 自己的一份指针。
+    // 关闭等待 compaction 线程退出和本 region 的 flush 回调结束。
     #[test]
     fn close_stops_the_compaction_thread_too() {
         let db = TestDb::open_with_compaction(usize::MAX, SOON);
-        assert_eq!(Arc::strong_count(&db.storage), 3);
 
         db.close().unwrap();
 
+        assert!(!db.flush.notify());
         assert_eq!(
             Arc::strong_count(&db.storage),
             1,
@@ -1293,12 +1415,11 @@ mod tests {
         );
     }
 
-    // 有 compaction 线程时，没有调用 close 就释放：两个后台线程都被停下。
+    // 释放 Db 时同样停止 compaction 线程和本 region 的 flush 回调。
     #[test]
     fn dropping_the_db_stops_the_compaction_thread_too() {
         let mut db = TestDb::open_with_compaction(usize::MAX, NEVER);
         let storage = Arc::clone(&db.storage);
-        assert_eq!(Arc::strong_count(&storage), 4);
 
         assert!(db.drop_db(), "释放 Db 没有按时结束");
 
@@ -1310,11 +1431,13 @@ mod tests {
     fn dropping_the_db_stops_the_flush_thread() {
         let mut db = TestDb::open(usize::MAX, NEVER);
         let storage = Arc::clone(&db.storage);
-        assert_eq!(Arc::strong_count(&storage), 3);
+        let pool = Arc::clone(&db.flush.pool);
+        let registration = Arc::clone(&db.flush.registration);
 
         assert!(db.drop_db(), "释放 Db 没有按时结束");
 
-        // 只剩测试自己手里的这一份。
+        // 保留池与登记的引用，确认 Db 的 Drop 已禁止再次提交。
+        assert!(!pool.submit(&registration));
         assert_eq!(Arc::strong_count(&storage), 1);
     }
 
@@ -1328,14 +1451,22 @@ mod tests {
                 enable_wal: true,
                 ..options_with_limit(200)
             };
-            let db = Db::open_with_intervals(dir.path(), options.clone(), NEVER, NEVER).unwrap();
+            let db = Db::open_with_intervals(
+                dir.path(),
+                options.clone(),
+                test_resources(),
+                NEVER,
+                NEVER,
+            )
+            .unwrap();
             for i in 0..50 {
                 db.put(format!("key-{i:03}").as_bytes(), b"value").unwrap();
             }
             db.delete(b"key-007").unwrap();
             drop(db);
 
-            let db = Db::open_with_intervals(dir.path(), options, SOON, NEVER).unwrap();
+            let db = Db::open_with_intervals(dir.path(), options, test_resources(), SOON, NEVER)
+                .unwrap();
 
             for i in 0..50 {
                 let expected = if i == 7 {

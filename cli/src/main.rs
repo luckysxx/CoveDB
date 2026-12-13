@@ -7,6 +7,7 @@ mod execute;
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use lsm::compaction::CompactionOptions;
@@ -15,6 +16,7 @@ use lsm::compaction::simple_leveled::SimpleLeveledOptions;
 use lsm::compaction::tiered::TieredOptions;
 use lsm::db::Db;
 use lsm::lsm_storage::LsmStorageOptions;
+use lsm::resources::{SharedOptions, SharedResources};
 
 use command::Command;
 use execute::execute;
@@ -78,7 +80,6 @@ fn main() -> anyhow::Result<()> {
     let options = LsmStorageOptions {
         memtable_size_limit,
         block_size: BLOCK_SIZE,
-        block_cache_size: BLOCK_CACHE_SIZE,
         // compaction 写出的文件与 flush 写出的一样大。
         target_sst_size: memtable_size_limit,
         max_levels: MAX_LEVELS,
@@ -86,7 +87,12 @@ fn main() -> anyhow::Result<()> {
         // 打开 WAL：可以用 crash 命令或 Ctrl-C 结束进程，再打开看数据是否都在。
         enable_wal: true,
     };
-    let db = Db::open(&dir, options).with_context(|| format!("打开数据库：{}", dir.display()))?;
+    let resources = Arc::new(SharedResources::new(SharedOptions {
+        block_cache_size: BLOCK_CACHE_SIZE,
+        ..SharedOptions::default()
+    }));
+    let db = Db::open(&dir, options, resources)
+        .with_context(|| format!("打开数据库：{}", dir.display()))?;
     println!("已打开 {}。输入 help 查看命令。", dir.display());
 
     run(&db, &dir)?;

@@ -40,12 +40,59 @@ use crate::manifest::{
     replay,
 };
 use crate::mem_table::{MemTable, MemTableIterator, bound_to_owned};
+use crate::resources::SharedResources;
 use crate::stats::{Stats, StatsSnapshot};
-use crate::table::{
-    BlockCache, FileMeta, FileObject, SsTable, SsTableBuilder, SsTableIterator, key_hash,
-    new_block_cache,
-};
+use crate::table::{FileMeta, FileObject, SsTable, SsTableBuilder, SsTableIterator, key_hash};
 use crate::wal;
+
+/// flush 失败的位置决定后台能否重做这一张表。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FlushStage {
+    Prepare,
+    Manifest,
+    Cleanup,
+}
+
+#[derive(Debug)]
+pub(crate) struct FlushFailure {
+    pub(crate) stage: FlushStage,
+    pub(crate) error: Error,
+}
+
+impl FlushStage {
+    fn failure(self, error: impl Into<Error>) -> FlushFailure {
+        FlushFailure {
+            stage: self,
+            error: error.into(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FlushAction {
+    Retry,
+    Stop,
+    Continue,
+}
+
+impl FlushFailure {
+    /// 后台怎样处理这次失败：
+    ///
+    /// - `Prepare`：状态没变，写了一半的 SST 是孤儿，重试会写一个新文件。I/O 错误可能
+    ///   是暂时的，重试；其他错误（如损坏）重做一遍结果相同，停止。
+    /// - `Manifest`：不知道记录是否落盘，尾部可能有半帧，再追加会造成中间损坏，停止。
+    /// - `Cleanup`：已经提交，只是旧 WAL 没删掉；它在高水位以下，打开时会被删除，继续。
+    ///
+    /// 不写兜底分支：以后新增阶段时编译器会要求在这里决定它的处理方式。
+    pub(crate) fn action(&self) -> FlushAction {
+        match (self.stage, &self.error) {
+            (FlushStage::Prepare, Error::Io(_)) => FlushAction::Retry,
+            (FlushStage::Prepare, _) => FlushAction::Stop,
+            (FlushStage::Manifest, _) => FlushAction::Stop,
+            (FlushStage::Cleanup, _) => FlushAction::Continue,
+        }
+    }
+}
 
 /// `scan` 返回的游标类型，从里往外读：
 /// memtable 那一组归并成一个，L0 的 SST 归并成一个，两路归并把它们合起来；
@@ -95,14 +142,14 @@ impl LsmStorageState {
     }
 }
 
+/// 一个库自己的配置。与别的库共用的资源（块缓存等）不在这里，见
+/// [`crate::resources::SharedOptions`]。
 #[derive(Debug, Clone)]
 pub struct LsmStorageOptions {
     /// 可写的 memtable 估算大小达到这个字节数就冻结。这是一条软线，允许略微超出。
     pub memtable_size_limit: usize,
     /// SST 里每个数据块的目标大小，字节。
     pub block_size: usize,
-    /// 块缓存的容量，字节。为 0 时不用块缓存，每次读块都从文件读。
-    pub block_cache_size: usize,
     /// compaction 写出的每个 SST 的目标大小，字节。一个文件写到这么大就封口，换下一个；
     /// 和块一样是一条软线，文件会稍大一点。flush 不受它限制，一张 memtable 写成一个文件。
     pub target_sst_size: usize,
@@ -156,8 +203,8 @@ pub struct LsmStorage {
     /// 下一个 SST 文件的编号。新建的数据库从 1 开始，打开已有的数据库时接着 manifest
     /// 记下的往后；只增不减，编号不重复使用。
     next_sst_id: AtomicUsize,
-    /// 所有 SST 共用的块缓存。容量设为 0 时没有缓存。
-    block_cache: Option<Arc<BlockCache>>,
+    /// 与别的库共用的资源，现在是块缓存：这个库的 SST 都接上它的块缓存。
+    resources: Arc<SharedResources>,
     /// 统计计数器：写入的字节、flush 写出的字节、点查进入的 SST、从文件读出的块。
     stats: Arc<Stats>,
     options: LsmStorageOptions,
@@ -178,16 +225,18 @@ impl LsmStorage {
     ///   [`Error::IncompatibleOptions`]。不合并、简单分层与 leveled 的形状相同，可以互换。
     /// - manifest 损坏、manifest 记下的 SST 不在了、目录里有 SST 或 WAL 却没有 manifest、
     ///   WAL 中间损坏：[`Error::Corruption`]。
-    pub fn open(path: &Path, options: LsmStorageOptions) -> Result<Self> {
+    ///
+    /// `resources` 是与别的库共用的资源，这个库的 SST 用它的块缓存。单独使用一个库时，
+    /// 建一份只给它用的。
+    pub fn open(
+        path: &Path,
+        options: LsmStorageOptions,
+        resources: Arc<SharedResources>,
+    ) -> Result<Self> {
         assert!(options.max_levels >= 1, "L0 之下至少要有 1 层");
         std::fs::create_dir_all(path)?;
 
-        let block_cache = if options.block_cache_size == 0 {
-            None
-        } else {
-            let capacity_bytes = options.block_cache_size as u64;
-            Some(Arc::new(new_block_cache(capacity_bytes)))
-        };
+        let block_cache = resources.block_cache();
         let stats = Arc::new(Stats::new());
 
         // 文件列表：重放 manifest 得到每个文件的元数据，再逐个打开、与文件本身核对。
@@ -263,7 +312,7 @@ impl LsmStorage {
             compaction_lock: Mutex::new(()),
             path: path.to_path_buf(),
             next_sst_id: AtomicUsize::new(next_sst_id),
-            block_cache,
+            resources,
             stats,
             options,
         })
@@ -304,14 +353,9 @@ impl LsmStorage {
         snapshot.levels.iter().map(|level| level.len()).collect()
     }
 
-    /// 块缓存里现在有几个块、一共多少字节。没有缓存时都是 0。
-    pub fn block_cache_usage(&self) -> (u64, u64) {
-        let Some(block_cache) = &self.block_cache else {
-            return (0, 0);
-        };
-        // 缓存的计数稍有延迟，先让它把积压的工作做完。
-        block_cache.run_pending_tasks();
-        (block_cache.entry_count(), block_cache.weighted_size())
+    /// 打开时传进来的共享资源。它的块缓存是与别的库共用的，占用是所有库加在一起的。
+    pub fn resources(&self) -> &Arc<SharedResources> {
+        &self.resources
     }
 
     /// 统计计数器当前的值。
@@ -714,6 +758,10 @@ impl LsmStorage {
     ///
     /// 写文件或追加 manifest 失败时返回错误，状态不变，那张表仍然留在冻结列表里。
     pub fn force_flush_next_imm_memtable(&self) -> Result<()> {
+        self.flush_next().map_err(|failure| failure.error)
+    }
+
+    pub(crate) fn flush_next(&self) -> std::result::Result<(), FlushFailure> {
         // 同一时刻只做一次 flush：下面要先看"最旧的表是哪张"，最后再把它拿掉，
         // 这中间不能有另一次 flush 插进来。冻结不受影响，它只往列表的开头加。
         let _flush_lock = self.flush_lock.lock().unwrap();
@@ -729,12 +777,15 @@ impl LsmStorage {
         // 不限大小，一张表写成一个文件；表是空的时候不写，得到 None。
         let mut memtable_iter =
             MemTableIterator::new(Arc::clone(&memtable), Bound::Unbounded, Bound::Unbounded);
-        let mut ssts = self.write_ssts(&mut memtable_iter, usize::MAX, false)?;
+        let mut ssts = self
+            .write_ssts(&mut memtable_iter, usize::MAX, false)
+            .map_err(|e| FlushStage::Prepare.failure(e))?;
         assert!(ssts.len() <= 1, "不限大小时最多写出一个文件");
         let sst = ssts.pop();
         if let Some(sst) = &sst {
             self.stats.add_flush_bytes_written(sst.file_size());
-            self.sync_dir()?;
+            self.sync_dir()
+                .map_err(|e| FlushStage::Prepare.failure(e))?;
         }
 
         // 换状态：复制一份，去掉末尾那张表，把新的 SST 放到 L0 的最前面（tiered 是放到
@@ -770,13 +821,15 @@ impl LsmStorage {
                 new_state.levels.insert(0, vec![sst]);
             }
         }
-        self.commit_state(&mut manifest, new_state, edit)?;
+        self.commit_state(&mut manifest, new_state, edit)
+            .map_err(|e| FlushStage::Manifest.failure(e))?;
         drop(manifest);
 
         // 先记高水位、后删文件：删之前崩溃，重启时它在高水位以下，同样被删掉；反过来的话，
         // 删了文件、高水位还没记下时崩溃，这张表的写入就丢了。
         if memtable.has_wal() {
-            std::fs::remove_file(wal_path(&self.path, memtable.id()))?;
+            std::fs::remove_file(wal_path(&self.path, memtable.id()))
+                .map_err(|e| FlushStage::Cleanup.failure(e))?;
         }
         Ok(())
     }
@@ -826,7 +879,7 @@ impl LsmStorage {
     /// 给构建器分配一个文件编号，写成文件，接上块缓存与计数器。构建器至少要有一条记录。
     fn finish_sst(&self, builder: SsTableBuilder) -> Result<Arc<SsTable>> {
         let sst_id = self.allocate_sst_id();
-        let block_cache = self.block_cache.clone();
+        let block_cache = self.resources.block_cache();
         let sst = builder
             .build(sst_id, block_cache, &self.path_of_sst(sst_id))?
             .with_stats(Arc::clone(&self.stats));
@@ -1055,7 +1108,7 @@ fn visible_value(value: Bytes) -> Option<Bytes> {
 mod tests {
     use super::*;
     use crate::iterators::vec_iterator::{collect_all, expected};
-    use crate::test_util::run_with_deadline;
+    use crate::test_util::{no_cache_resources, run_with_deadline, test_resources};
     use std::collections::BTreeMap;
     use std::thread;
 
@@ -1091,9 +1144,10 @@ mod tests {
         /// memtable 里没有写成 SST 的数据，开了 WAL 时从 WAL 重建，没开时就没有了。
         pub(super) fn reopen(self) -> TestStorage {
             let options = self.storage.options.clone();
+            let resources = Arc::clone(&self.storage.resources);
             let TestStorage { storage, dir } = self;
             drop(storage);
-            let storage = LsmStorage::open(dir.path(), options).unwrap();
+            let storage = LsmStorage::open(dir.path(), options, resources).unwrap();
             TestStorage { storage, dir }
         }
 
@@ -1164,7 +1218,6 @@ mod tests {
             memtable_size_limit,
             // 块给得很小，让测试里的 SST 也有好几个块。
             block_size: 64,
-            block_cache_size: 1 << 20,
             target_sst_size: 1024,
             max_levels: 3,
             compaction: CompactionOptions::NoCompaction,
@@ -1172,10 +1225,18 @@ mod tests {
         })
     }
 
-    /// 用给定的选项在一个新的临时目录里打开引擎。
+    /// 用给定的选项在一个新的临时目录里打开引擎，用一份 1 MB 块缓存的共享资源。
     pub(super) fn open_with_options(options: LsmStorageOptions) -> TestStorage {
+        open_with_resources(options, test_resources())
+    }
+
+    /// 与 `open_with_options` 相同，共享资源由调用方给出。
+    pub(super) fn open_with_resources(
+        options: LsmStorageOptions,
+        resources: Arc<SharedResources>,
+    ) -> TestStorage {
         let dir = tempfile::tempdir().unwrap();
-        let storage = LsmStorage::open(dir.path(), options).unwrap();
+        let storage = LsmStorage::open(dir.path(), options, resources).unwrap();
         TestStorage { storage, dir }
     }
 
@@ -1594,7 +1655,7 @@ mod tests {
         for (key, value) in pairs {
             builder.add(key.as_bytes(), value.as_bytes());
         }
-        let block_cache = storage.block_cache.clone();
+        let block_cache = storage.resources.block_cache();
         let sst = builder.build(id, block_cache, &path).unwrap();
         let sst = Arc::new(sst.with_stats(Arc::clone(&storage.stats)));
 
@@ -1949,7 +2010,7 @@ mod tests {
             for (key, value) in pairs.iter() {
                 builder.add(key.as_bytes(), value.as_bytes());
             }
-            let block_cache = storage.block_cache.clone();
+            let block_cache = storage.resources.block_cache();
             let sst = builder.build(*id, block_cache, &path).unwrap();
             sstables.push(Arc::new(sst.with_stats(Arc::clone(&storage.stats))));
         }
@@ -2274,6 +2335,24 @@ mod tests {
         assert_eq!(storage.stats().blocks_read, 3);
     }
 
+    // 只有提交前 I/O 失败允许重做；清理失败要继续处理后续表，MANIFEST 失败要停。
+    #[test]
+    fn r02_flush_error_action() {
+        for (stage, action) in [
+            (FlushStage::Prepare, FlushAction::Retry),
+            (FlushStage::Manifest, FlushAction::Stop),
+            (FlushStage::Cleanup, FlushAction::Continue),
+        ] {
+            assert_eq!(stage.failure(std::io::Error::other("I/O")).action(), action);
+        }
+        assert_eq!(
+            FlushStage::Prepare
+                .failure(Error::Corruption("损坏".into()))
+                .action(),
+            FlushAction::Stop
+        );
+    }
+
     // ---------- 写路径：flush ----------
 
     /// 写入几条记录，然后冻结。
@@ -2302,14 +2381,13 @@ mod tests {
         let options = LsmStorageOptions {
             memtable_size_limit: 1024,
             block_size: 64,
-            block_cache_size: 1 << 20,
             target_sst_size: 1024,
             max_levels: 3,
             compaction: CompactionOptions::NoCompaction,
             enable_wal: false,
         };
 
-        let _storage = LsmStorage::open(&path, options).unwrap();
+        let _storage = LsmStorage::open(&path, options, test_resources()).unwrap();
 
         assert!(path.is_dir());
     }
@@ -2863,13 +2941,13 @@ mod tests {
         }
         storage.freeze_memtable().unwrap();
         storage.flush_all_imm_memtables().unwrap();
-        assert_eq!(storage.block_cache_usage(), (0, 0));
+        assert_eq!(storage.resources.block_cache_usage(), (0, 0));
 
         assert_eq!(
             storage.get(b"key-042").unwrap(),
             Some(Bytes::from_static(b"value"))
         );
-        let (blocks_after_first_get, bytes_after_first_get) = storage.block_cache_usage();
+        let (blocks_after_first_get, bytes_after_first_get) = storage.resources.block_cache_usage();
         assert_eq!(blocks_after_first_get, 1);
         assert!(bytes_after_first_get > 0);
 
@@ -2877,7 +2955,7 @@ mod tests {
             storage.get(b"key-042").unwrap(),
             Some(Bytes::from_static(b"value"))
         );
-        assert_eq!(storage.block_cache_usage().0, 1);
+        assert_eq!(storage.resources.block_cache_usage().0, 1);
     }
 
     // ---------- 按 key 范围跳过 SST ----------
@@ -2890,7 +2968,7 @@ mod tests {
         add_l0_sst(&storage, &dir, 1, &[("d", "4"), ("e", "5"), ("f", "6")]);
         add_l0_sst(&storage, &dir, 2, &[("a", "1"), ("b", "2"), ("c", "3")]);
         add_l0_sst(&storage, &dir, 3, &[("g", "7"), ("h", "8"), ("i", "9")]);
-        assert_eq!(storage.block_cache_usage().0, 0);
+        assert_eq!(storage.resources.block_cache_usage().0, 0);
         (storage, dir)
     }
 
@@ -2901,7 +2979,11 @@ mod tests {
 
         assert_eq!(get_str(&storage, "e"), Some("5".to_string()));
 
-        assert_eq!(storage.block_cache_usage().0, 1, "读了范围之外的文件");
+        assert_eq!(
+            storage.resources.block_cache_usage().0,
+            1,
+            "读了范围之外的文件"
+        );
     }
 
     // 落在所有文件范围之外、或者两个文件之间的 key：一个块都不读。
@@ -2913,7 +2995,11 @@ mod tests {
         assert_eq!(get_str(&storage, "cc"), None);
         assert_eq!(get_str(&storage, "z"), None);
 
-        assert_eq!(storage.block_cache_usage().0, 0, "读了范围之外的文件");
+        assert_eq!(
+            storage.resources.block_cache_usage().0,
+            0,
+            "读了范围之外的文件"
+        );
     }
 
     // 扫描只为与范围相交的文件建游标，结果不受影响。
@@ -2924,7 +3010,11 @@ mod tests {
         let records = scan_range(&storage, Bound::Included(b"d"), Bound::Excluded(b"g"));
 
         assert_eq!(records, expected(&[("d", "4"), ("e", "5"), ("f", "6")]));
-        assert_eq!(storage.block_cache_usage().0, 1, "读了与范围不相交的文件");
+        assert_eq!(
+            storage.resources.block_cache_usage().0,
+            1,
+            "读了与范围不相交的文件"
+        );
     }
 
     // 跨过文件边界的扫描与不设范围的扫描：结果完整，按 key 排好。
@@ -3037,20 +3127,19 @@ mod tests {
         assert_eq!(stats.blocks_read, 0);
     }
 
-    // 块缓存的容量设为 0 时没有缓存：每次读块都从文件读，结果照样正确。
+    // 共享资源里块缓存的容量设为 0 时没有缓存：每次读块都从文件读，结果照样正确。
     #[test]
     fn zero_block_cache_size_disables_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let options = LsmStorageOptions {
             memtable_size_limit: usize::MAX,
             block_size: 64,
-            block_cache_size: 0,
             target_sst_size: 1024,
             max_levels: 3,
             compaction: CompactionOptions::NoCompaction,
             enable_wal: false,
         };
-        let storage = LsmStorage::open(dir.path(), options).unwrap();
+        let storage = LsmStorage::open(dir.path(), options, no_cache_resources()).unwrap();
         storage.put(b"a", b"1").unwrap();
         storage.freeze_memtable().unwrap();
         storage.flush_all_imm_memtables().unwrap();
@@ -3059,8 +3148,85 @@ mod tests {
             assert_eq!(get_str(&storage, "a"), Some("1".to_string()));
         }
 
-        assert_eq!(storage.block_cache_usage(), (0, 0));
+        assert_eq!(storage.resources.block_cache_usage(), (0, 0));
         assert_eq!(storage.stats().blocks_read, 3);
+    }
+
+    // ---------- 共享资源 ----------
+
+    /// 两个库用同一份共享资源，各自写入同一个 key、不同的 value 并 flush。两个库的文件
+    /// 编号都从 1 开始分，第一个 SST 的编号相同。
+    fn two_storages_sharing(resources: &Arc<SharedResources>) -> (TestStorage, TestStorage) {
+        let options = open_without_auto_freeze().options.clone();
+        let first = open_with_resources(options.clone(), Arc::clone(resources));
+        let second = open_with_resources(options, Arc::clone(resources));
+        first.put(b"k", b"first").unwrap();
+        second.put(b"k", b"second").unwrap();
+        for storage in [&first, &second] {
+            storage.freeze_memtable().unwrap();
+            storage.flush_all_imm_memtables().unwrap();
+        }
+        (first, second)
+    }
+
+    // 两个库共用一个块缓存：文件编号相同也不会读到对方的块，缓存里两个库的块各有一个。
+    #[test]
+    fn storages_sharing_a_block_cache_do_not_mix_blocks() {
+        let resources = test_resources();
+        let (first, second) = two_storages_sharing(&resources);
+        assert_eq!(
+            state_ids(&first),
+            state_ids(&second),
+            "两个库的文件编号应当相同"
+        );
+
+        // 各读两遍：第二遍从缓存里拿，拿到的仍是自己的块。
+        for _ in 0..2 {
+            assert_eq!(get_str(&first, "k"), Some("first".to_string()));
+            assert_eq!(get_str(&second, "k"), Some("second".to_string()));
+        }
+
+        assert_eq!(resources.block_cache_usage().0, 2);
+        assert_eq!(first.stats().blocks_read, 1);
+        assert_eq!(second.stats().blocks_read, 1);
+    }
+
+    // 库关掉之后，它的块留在共享的缓存里，等淘汰；另一个库照常使用缓存。
+    #[test]
+    fn blocks_of_a_dropped_storage_stay_in_the_shared_cache() {
+        let resources = test_resources();
+        let (first, second) = two_storages_sharing(&resources);
+        assert_eq!(get_str(&first, "k"), Some("first".to_string()));
+        assert_eq!(get_str(&second, "k"), Some("second".to_string()));
+
+        drop(first);
+
+        assert_eq!(resources.block_cache_usage().0, 2);
+        assert_eq!(get_str(&second, "k"), Some("second".to_string()));
+        assert_eq!(second.stats().blocks_read, 1, "第二次读应当命中缓存");
+    }
+
+    // 重新打开时换上新的共享资源：原来那份缓存里的块不再被用到，新缓存从空开始。
+    #[test]
+    fn reopen_with_new_resources_starts_with_an_empty_cache() {
+        let old_resources = test_resources();
+        let storage = open_with_resources(
+            open_without_auto_freeze().options.clone(),
+            Arc::clone(&old_resources),
+        );
+        flush_pairs(&storage, &[("a", "1")]);
+        assert_eq!(get_str(&storage, "a"), Some("1".to_string()));
+        let options = storage.options.clone();
+        let TestStorage { storage, dir } = storage;
+        drop(storage);
+
+        let new_resources = test_resources();
+        let storage = LsmStorage::open(dir.path(), options, Arc::clone(&new_resources)).unwrap();
+        assert_eq!(get_str(&storage, "a"), Some("1".to_string()));
+
+        assert_eq!(old_resources.block_cache_usage().0, 1);
+        assert_eq!(new_resources.block_cache_usage().0, 1);
+        assert_eq!(storage.stats().blocks_read, 1);
     }
 
     // ---------- 重启：manifest ----------
@@ -3083,7 +3249,6 @@ mod tests {
         LsmStorageOptions {
             memtable_size_limit: usize::MAX,
             block_size: 64,
-            block_cache_size: 1 << 20,
             target_sst_size: 1024,
             max_levels: 3,
             compaction: CompactionOptions::NoCompaction,
@@ -3215,7 +3380,8 @@ mod tests {
     #[test]
     fn reopen_rejects_another_shape() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = LsmStorage::open(dir.path(), no_compaction_options()).unwrap();
+        let storage =
+            LsmStorage::open(dir.path(), no_compaction_options(), test_resources()).unwrap();
         flush_pairs(&storage, &[("a", "1")]);
         let sst_name = sst_file_name(storage.snapshot().l0_sstables[0].id());
         drop(storage);
@@ -3233,6 +3399,7 @@ mod tests {
                 compaction: tiered.clone(),
                 ..no_compaction_options()
             },
+            test_resources(),
         ));
         assert_incompatible(LsmStorage::open(
             dir.path(),
@@ -3240,6 +3407,7 @@ mod tests {
                 max_levels: 4,
                 ..no_compaction_options()
             },
+            test_resources(),
         ));
         assert!(dir.path().join(&sst_name).exists());
 
@@ -3248,15 +3416,20 @@ mod tests {
             compaction: tiered,
             ..no_compaction_options()
         };
-        drop(LsmStorage::open(tiered_dir.path(), tiered_options).unwrap());
-        assert_incompatible(LsmStorage::open(tiered_dir.path(), no_compaction_options()));
+        drop(LsmStorage::open(tiered_dir.path(), tiered_options, test_resources()).unwrap());
+        assert_incompatible(LsmStorage::open(
+            tiered_dir.path(),
+            no_compaction_options(),
+            test_resources(),
+        ));
     }
 
     // 不合并、简单分层、leveled 的形状相同，可以换着打开，数据照常读得到。
     #[test]
     fn reopen_allows_switching_between_layered_strategies() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = LsmStorage::open(dir.path(), no_compaction_options()).unwrap();
+        let storage =
+            LsmStorage::open(dir.path(), no_compaction_options(), test_resources()).unwrap();
         flush_pairs(&storage, &[("a", "1")]);
         flush_pairs(&storage, &[("b", "2")]);
         drop(storage);
@@ -3270,7 +3443,7 @@ mod tests {
             ),
             ..no_compaction_options()
         };
-        let storage = LsmStorage::open(dir.path(), simple).unwrap();
+        let storage = LsmStorage::open(dir.path(), simple, test_resources()).unwrap();
         while storage.compact_once().unwrap() {}
         flush_pairs(&storage, &[("c", "3")]);
         drop(storage);
@@ -3283,7 +3456,7 @@ mod tests {
             }),
             ..no_compaction_options()
         };
-        let storage = LsmStorage::open(dir.path(), leveled).unwrap();
+        let storage = LsmStorage::open(dir.path(), leveled, test_resources()).unwrap();
         while storage.compact_once().unwrap() {}
         assert_eq!(
             scan_all(&storage),
@@ -3299,7 +3472,8 @@ mod tests {
         std::fs::write(dir.path().join(MANIFEST_FILE_NAME), b"").unwrap();
         std::fs::write(dir.path().join("00001.sst"), b"left over").unwrap();
 
-        let storage = LsmStorage::open(dir.path(), no_compaction_options()).unwrap();
+        let storage =
+            LsmStorage::open(dir.path(), no_compaction_options(), test_resources()).unwrap();
 
         assert!(!dir.path().join("00001.sst").exists());
         assert_eq!(storage.l0_sstable_count(), 0);
@@ -3317,7 +3491,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("00001.sst"), b"someone else's").unwrap();
 
-        assert_open_corruption(LsmStorage::open(dir.path(), no_compaction_options()));
+        assert_open_corruption(LsmStorage::open(
+            dir.path(),
+            no_compaction_options(),
+            test_resources(),
+        ));
         assert!(dir.path().join("00001.sst").exists());
         assert!(!dir.path().join(MANIFEST_FILE_NAME).exists());
     }
@@ -3326,13 +3504,18 @@ mod tests {
     #[test]
     fn a_missing_listed_sst_is_corruption() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = LsmStorage::open(dir.path(), no_compaction_options()).unwrap();
+        let storage =
+            LsmStorage::open(dir.path(), no_compaction_options(), test_resources()).unwrap();
         flush_pairs(&storage, &[("a", "1")]);
         let sst_name = sst_file_name(storage.snapshot().l0_sstables[0].id());
         drop(storage);
         std::fs::remove_file(dir.path().join(&sst_name)).unwrap();
 
-        let message = assert_open_corruption(LsmStorage::open(dir.path(), no_compaction_options()));
+        let message = assert_open_corruption(LsmStorage::open(
+            dir.path(),
+            no_compaction_options(),
+            test_resources(),
+        ));
         assert!(message.contains(&sst_name), "{message}");
     }
 
@@ -3341,7 +3524,8 @@ mod tests {
     #[test]
     fn a_replaced_sst_is_corruption() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = LsmStorage::open(dir.path(), no_compaction_options()).unwrap();
+        let storage =
+            LsmStorage::open(dir.path(), no_compaction_options(), test_resources()).unwrap();
         flush_pairs(&storage, &[("a", "1")]);
         flush_pairs(&storage, &[("b", "2"), ("c", "2")]);
         // L0 新的在前：[1] 是先写的那个。
@@ -3350,7 +3534,11 @@ mod tests {
         drop(storage);
         std::fs::copy(dir.path().join(&newer), dir.path().join(&older)).unwrap();
 
-        let message = assert_open_corruption(LsmStorage::open(dir.path(), no_compaction_options()));
+        let message = assert_open_corruption(LsmStorage::open(
+            dir.path(),
+            no_compaction_options(),
+            test_resources(),
+        ));
         assert!(message.contains(&older), "{message}");
         assert!(message.contains("ID"), "{message}");
         assert!(message.contains("最小 key"), "{message}");
@@ -3360,7 +3548,8 @@ mod tests {
     #[test]
     fn a_corrupted_sst_error_names_the_file() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = LsmStorage::open(dir.path(), no_compaction_options()).unwrap();
+        let storage =
+            LsmStorage::open(dir.path(), no_compaction_options(), test_resources()).unwrap();
         flush_pairs(&storage, &[("a", "1")]);
         let sst_name = sst_file_name(storage.snapshot().l0_sstables[0].id());
         drop(storage);
@@ -3370,7 +3559,11 @@ mod tests {
         bytes[last] ^= 0xff;
         std::fs::write(&path, &bytes).unwrap();
 
-        let message = assert_open_corruption(LsmStorage::open(dir.path(), no_compaction_options()));
+        let message = assert_open_corruption(LsmStorage::open(
+            dir.path(),
+            no_compaction_options(),
+            test_resources(),
+        ));
         assert!(message.contains(&sst_name), "{message}");
     }
 
@@ -3378,14 +3571,19 @@ mod tests {
     #[test]
     fn a_manifest_without_header_is_corruption() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = LsmStorage::open(dir.path(), no_compaction_options()).unwrap();
+        let storage =
+            LsmStorage::open(dir.path(), no_compaction_options(), test_resources()).unwrap();
         flush_pairs(&storage, &[("a", "1")]);
         drop(storage);
         let path = dir.path().join(MANIFEST_FILE_NAME);
         let without_header = std::fs::read(&path).unwrap()[crate::manifest::HEADER_SIZE..].to_vec();
         std::fs::write(&path, &without_header).unwrap();
 
-        assert_open_corruption(LsmStorage::open(dir.path(), no_compaction_options()));
+        assert_open_corruption(LsmStorage::open(
+            dir.path(),
+            no_compaction_options(),
+            test_resources(),
+        ));
         assert_eq!(std::fs::read(&path).unwrap(), without_header);
     }
 
@@ -3878,7 +4076,7 @@ mod tests {
         bytes[6] ^= 0xff;
         std::fs::write(&path, &bytes).unwrap();
 
-        assert_open_corruption(LsmStorage::open(dir.path(), options));
+        assert_open_corruption(LsmStorage::open(dir.path(), options, test_resources()));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
@@ -3894,7 +4092,7 @@ mod tests {
         let TestStorage { storage, dir } = storage;
         drop(storage);
 
-        let storage = LsmStorage::open(dir.path(), options).unwrap();
+        let storage = LsmStorage::open(dir.path(), options, test_resources()).unwrap();
 
         assert_eq!(storage.get(b"a").unwrap(), Some(Bytes::from_static(b"1")));
         assert!(!storage.snapshot().memtable.has_wal());
@@ -3909,7 +4107,11 @@ mod tests {
         let path = dir.path().join("00001.wal");
         std::fs::write(&path, crate::wal::encode_batch(&[(b"a", b"1")])).unwrap();
 
-        assert_open_corruption(LsmStorage::open(dir.path(), no_compaction_options()));
+        assert_open_corruption(LsmStorage::open(
+            dir.path(),
+            no_compaction_options(),
+            test_resources(),
+        ));
         assert!(path.exists());
         assert!(!dir.path().join(MANIFEST_FILE_NAME).exists());
     }

@@ -1,6 +1,6 @@
 # 多个 region 共享资源
 
-状态：部分已整理（设计已定，代码未写）
+状态：部分已整理（设计已定；块缓存已共享，线程池与 memtable 额度未写）
 
 ## 位置
 
@@ -87,6 +87,8 @@ struct RegionTasks {
 - 停：置 `stopped`，等 `running` 归零。返回之后不会再有任务碰这个 region。
 
 标志叫"停止"而不叫"分裂"：删除、关闭用的是同一个动作。它是单向的，停掉的 region 不再恢复，少一种状态。
+
+回调在锁外执行。如果它在 `try_start` 和 `finish` 之间 panic 并展开调用栈，worker 会跳过普通的后续语句，留下一个再也无法归零的在途计数。`worker_loop` 用 `catch_unwind` 执行回调，收到正常返回值或捕获到 panic 后都调用 `finish`。这里的 `AssertUnwindSafe` 由调用方承担判断责任：调度器可以继续记账，回调已经改动的数据仍需由回调所属模块保证一致性。进程直接 abort 时不会执行这条收尾路径。
 
 ## compaction
 
@@ -182,6 +184,30 @@ manifest 原来只记文件编号，重启时按编号拼出文件名再打开�
 
 所以格式宣布稳定之前：每次升格式只认当前一版，遇到旧版本返回说明原因的错误，删掉旧的读法；但要保证每种文件都能认出自己的版本，否则旧数据会被当成新格式去解。宣布稳定的时机定在第一次需要两个版本同时存在、或第一次舍不得重建数据的时候，按路线最可能是分布式阶段做滚动升级时；从那一版起才开始保留旧读法。到那时开关很便宜，因为版本号与扩展点已经在了。
 
+## 共享资源怎样交给每个库
+
+### 一个结构，由打开者建
+
+共享的资源放进一个结构，由打开这些库的一方建一份，打开每个库时传进去；库只拿一份指针，不自己建。单独使用一个库时也走这条路，只是这份资源只给它一个库用：引擎里只有一条打开的路径，不会出现"共享时一套代码、单独用时另一套代码"。
+
+这个结构以 `Arc<SharedResources>` 的形式传，而不是把结构做成可以随便复制的句柄（内部每个成员各是一个 `Arc`）。差别在线程池进来以后：池子里的线程要有一个明确的所有者负责叫停、等它们结束；句柄可以随便复制时，"谁负责停"说不清，最后一个句柄放手时在哪个线程里等、等多久都不确定。用一个 `Arc` 包住整个结构，所有者是"最后一个持有者"，释放的时机和顺序都看得清。
+
+### 配置分成两份
+
+配置随之分成两份：**每个库自己的**（memtable 上限、块大小、合并策略、要不要 WAL）与**资源的总量**（块缓存的容量，以后是线程数与 memtable 的总额度）。总量不该放在每个库的配置里：一个库接收共享资源时，它配置里的"缓存容量"要么被忽略，要么与别的库的冲突，一个时有效、时无效的字段只会让人读错。TiKV 也是这样分的：所有 tablet 共用的 `CfResources` 与每个 tablet 的列族配置分开。
+
+### 元数据另有一份
+
+管理元数据的那个库（存 region 记录的元数据库）不与 region 共用资源，另建一份、不带缓存。共用的话，以后元数据的写入会算进 memtable 的总额度、元数据的 flush 会排在数据的 flush 后面，而 region 能不能打开、路由能不能更新都取决于它。代价只是它自己多两个后台线程。
+
+### 占用只能整体报
+
+块缓存共享之后，"某个库占了多少缓存"拿不到了：缓存按键淘汰，不按所有者计数，要知道只能遍历全部条目、再按文件 ID 找回所属的库。所以占用改为共享资源整体报一次；每个库自己的计数（从文件读出了多少块）不受影响，命中情况照样看得出。
+
+### 不再用到的块
+
+文件被合并删掉、库被关掉之后，它们的块还留在共享的缓存里，直到被淘汰。ID 不会重复，留着不会读错，只是暂时占着容量。主动清（遍历缓存、按 ID 删）要扫描整个缓存；更重要的是分裂之后父 region 的文件由子 region 共用，父 region 关闭时清掉这些块，子 region 就命中不了它们了。RocksDB 也是让这些块自然淘汰。
+
 ## memtable 的总额度
 
 ### 为什么单个上限不够
@@ -211,25 +237,56 @@ manifest 原来只记文件编号，重启时按编号拼出文件名再打开�
 - **每个 region 一份 WAL。** 同步写各自 fsync，group commit 只能在一个 region 内攒批。分布式阶段 Raft 日志就是 WAL，各 region 的引擎关掉自己的 WAL（TiKV 的 tablet 就是这样）。
 - 合并的优先级、块缓存分片、调度器的锁竞争：性能优化，留 TODO。
 
+### flush 回调怎样找到自己的引擎
+
+每个 region 的 `Db` 拿着自己的 `Arc<LsmStorage>`，共享队列里的通知则拿着 `Arc<RegionTaskRegistration>`。写入线程冻结 memtable 后，只要提交本 region 的任务。worker 取走任务，经过 `try_start` 登记，才调用回调去检查冻结列表。相同的文件编号可以出现在不同 region 中，因此回调需要找到创建它的那个引擎。
+
+共享 flush 池的设计是在创建任务时用 `Arc::downgrade(&storage)` 保存弱引用。排队期间，这条通知不会延长引擎的寿命。执行时调用 `upgrade()`，拿到 `Some(Arc<LsmStorage>)` 就持有它直到本次 flush 结束；拿到 `None` 说明引擎已经释放，可以直接返回。
+
+引擎仍然存在时也可能已经开始关闭，因此能取得强引用只说明对象还在。是否允许开工由 `try_start` 在任务锁下决定。关闭先得到锁，排队的旧通知就会跳过回调；worker 先登记，关闭方就等它 `finish` 后再做最后的 flush。其他 region 可以继续用同一个池。
+
+### 打开时怎样通知 flush 池
+
+WAL 重放可能留下多张冻结表。共享 flush 池在 `Db::open` 成功返回前接收首次通知：先完成引擎恢复、创建本 region 的任务并完成其余可能失败的初始化，然后检查 `imm_memtable_count()`。大于零就提交一条通知，等于零就直接返回。worker 按该 region 的冻结列表执行 flush，打开方提交后即可返回。
+
+验收时，重开一个能从 WAL 恢复出多张冻结表的库，此后保持库打开且不再写入，观察后台是否把冻结表全部写成 SST；在提交入口检查恢复有表时仅提交一次，空库打开时提交零次。
+
+### flush 失败后何时重试
+
+共享池的设计由引擎根据失败发生的位置决定能否重做。调度器只接收引擎明确标为可重试的通知。
+
+| 失败位置 | 引擎的处理 |
+| --- | --- |
+| 创建新 SST 时磁盘已满，尚未追加 MANIFEST | 冻结表仍在，等空间可用后可以重新生成 SST。 |
+| MANIFEST 追加或同步出错 | 记录可能只写了一部分，也可能已经完整落盘。停止向受影响的 MANIFEST 追加并上报错误，避免再次提交同一张表。 |
+| 提交已成功，删除旧 WAL 失败 | 保留已提交的结果，报告清理错误；重开时按已提交的 WAL 高水位清理残留。 |
+
+对可重试的失败，worker 结束本次回调，由共享调度器在到期后重新提交。等待期间 worker 可以处理其他 region。每个 region 最多保留一条待重试通知，首次延迟以原轮询间隔 50 毫秒为起点，连续失败时延长，成功后重置。任务停止后，旧的重试通知也受同一停止标记约束。
+
 ## 本项目的做法
 
 已定：
 
 - engine 里新增共享资源结构，`Db` 打开时接收它；`Store` 建一份分给每个 region；单独使用的 `Db` 是只有一个成员的共享资源，不留两条代码路径。
 - 块缓存整个引擎一个；SST 写出时生成 128 位随机 ID 存进文件（格式升到版本 3），缓存键为 `(文件 ID, 块的偏移)`；这一步只定键的形式，索引与 filter 进缓存留在欠账里。
+- 共享资源是 `engine/src/resources.rs` 的 `SharedResources`，以 `Arc` 传；`LsmStorage::open` 与 `Db::open` 多一个参数 `resources`，`Db::resources()` 取回它。资源的总量在 `SharedOptions`（现在只有 `block_cache_size`），`LsmStorageOptions` 不再有块缓存的容量。
+- `Store` 按 `StoreOptions::shared` 建一份给全部 region；元数据库另建一份、不带缓存。占用由 `SharedResources::block_cache_usage`（`Store::block_cache_usage`）整体报，`Db` 与 `RegionUsage` 不再报块缓存。
+- 删掉的文件、关掉的库，它们的块不主动清出，留给淘汰。
+- 基准的两种预算：`split` 是一整份共享缓存（R02 之前是平分成 N 份），`per-region` 是一整份乘以 region 数；memtable 上限在第 4 步之前照旧。
 - SST 版本 3 改为目录式布局：末尾（带 crc32）只记目录块与索引块的位置；目录块是"名字 → 位置"，登记 filter 与属性块，以后的数据块也在这里登记；属性块是"名字 → 值"，ID 是其中一项；名字带 `lsm.` 前缀。
 - ID 是写 SST 时向操作系统要的 16 字节随机数（`getrandom`，失败时返回 I/O 错误），属性名 `lsm.unique_id`；来历另记 `lsm.file_number` 与 `lsm.created_at`（Unix 毫秒）。
 - manifest 的 `VersionEdit.added` 改为每文件一份的 `FileMeta`（编号、ID、文件大小、最小与最大 key，以后再加字段；每一项打开时都与文件核对，对不上返回 `Corruption`、整个库拒绝打开）；`removed` 仍只记编号，删掉一个文件只需要知道是哪一个。ID 与 key 在 JSON 里写成小写十六进制字符串（ID 固定 32 个字符），与数字数组相比体积约一半、和 ID 是同一套写法，也不用加依赖。
 - 格式宣布稳定之前只认当前一版：SST 版本 3 起不再读版本 1、2，manifest 不再读没有 `FileMeta` 的旧记录；manifest 文件开头加 8 字节的文件头（魔数 `LSMM` 与格式版本，版本 1），没有或不对时拒绝打开。版本号不放进 `Init` 记录：放在 JSON 里，要先按 JSON 解析才读得到它，记录的编码方式一变（以后很可能改成二进制）它就失去作用；放在记录之外，读的人先看版本再决定怎样解后面的内容，与 SST 末尾的魔数和版本是同一个思路。文件头只写了一半（新建时崩溃）时是它的开头一段，重写即可；不到 8 字节又不是开头一段时是别的内容，返回 `Corruption`。所以旧文件没有 ID 的问题不存在。
-- flush 与 compaction 各一个固定线程数的池，线程从共享队列自己取活；消息的含义是"去看一眼"；每个 region 一份 `{stopped, queued, running}` 加条件变量，入队去重、出队清 `queued`、停 region 时等在途任务。
+- flush 与 compaction 各一个固定线程数的池，线程从共享队列自己取活；消息的含义是"去看一眼"；每个 region 的每类任务各有一份 `{stopped, queued, running}` 加条件变量，入队去重、出队清 `queued`、停 region 时等在途任务。
+- 通用调度器在 `engine/src/scheduler.rs`。队列持有 `Arc<RegionTaskRegistration>`，worker 出队后释放队列锁，再检查该任务的状态。活跃任务可以重新入队，所以同一个 region 的回调可能被两个 worker 同时进入。调度器负责通知去重，实际 flush 的互斥由引擎的 `flush_lock` 保证。
+- flush 回调捕获 `Weak<LsmStorage>`，由 worker 在获准开工后临时取得强引用，见上文“flush 回调怎样找到自己的引擎”。
 - compaction 由 flush 写出文件、region 打开、合并失败重试、分裂之后这几处叫醒，不再轮询；每次做一个任务，还有活就放回队尾；池子大小就是全引擎的合并并发上限。
 - memtable 全局计数，超额时按大小挑 region 冻结并 flush，降到低水位为止。
 - SST 的目标大小与 memtable 上限脱钩，是一个固定值；多 region 基准平分资源时它也保持整份。
 
 待定（到对应的步骤再定）：
 
-- 队列里放引擎指针还是 region ID。
-- flush、合并失败后由谁、隔多久重试（原来靠定时醒来）。
+- compaction 的失败分类与重试策略留到接入合并池时确定。
 - memtable 额度要不要加按时间的兜底、要不要做写入等待。
 
 ## 工业对照
@@ -262,4 +319,4 @@ manifest 原来只记文件编号，重启时按编号拼出文件名再打开�
 
 - TiKV（commit `6cdd89619`）：`src/config/mod.rs`（`CfResources`、`build_shared_rocks_env`、`write_buffer_flush_oldest_first`）。
 - GreptimeDB（`references/greptimedb/`）：`src/mito2/src/flush.rs`、`src/mito2/src/worker/handle_flush.rs`、`src/mito2/src/worker.rs`、`src/mito2/src/memtable/bulk.rs`、`src/mito2/src/cache.rs`、`src/store-api/src/storage/file.rs`。
-- 本项目：`engine/src/db.rs`（原来的两个后台线程）、`engine/src/table.rs`（`BlockCache`）、`store/src/store.rs`（每个 region 一个 `Db`）。
+- 本项目：`engine/src/resources.rs`（`SharedResources`）、`engine/src/db.rs`（原来的两个后台线程）、`engine/src/table.rs`（`BlockCache`）、`store/src/store.rs`（每个 region 一个 `Db`，共用一份 `SharedResources`）。

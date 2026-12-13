@@ -468,6 +468,7 @@ mod tests {
 
     use lsm::compaction::CompactionOptions;
     use lsm::lsm_storage::LsmStorageOptions;
+    use lsm::resources::SharedOptions;
 
     use super::*;
     use crate::region::{RegionId, RegionState};
@@ -505,12 +506,12 @@ mod tests {
             region_options: LsmStorageOptions {
                 memtable_size_limit: 4096,
                 block_size: 256,
-                block_cache_size: 0,
                 target_sst_size: 4096,
                 max_levels: 1,
                 compaction: CompactionOptions::NoCompaction,
                 enable_wal: true,
             },
+            shared: SharedOptions::default(),
             initial_split_keys: split_keys.iter().map(|key| key.to_vec()).collect(),
         };
         let store = Arc::new(Store::open(dir, options).unwrap());

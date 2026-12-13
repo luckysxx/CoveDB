@@ -34,7 +34,8 @@ const USAGE: &str = "\
                      大于 1 时连续几条攒成一批，引擎用写批次；延迟按每次调用计（默认 1）
   --scan-length N    范围扫描每次读的记录数（默认 100）
   --memtable-mb N    被测对象为 engine 时，memtable 的上限，单位 MB（默认 64）
-  --block-cache-mb N 被测对象为 engine 时，块缓存的容量，单位 MB；0 表示不用（默认 64）
+  --block-cache-mb N 块缓存的容量，单位 MB；0 表示不用（默认 64）。被测对象为 store 时
+                     全部 region 共用一个缓存，总容量见 --budget
   --max-levels N     被测对象为 engine 时，L0 之下有几层（默认 4；tiered 不用）
   --compaction NAME  被测对象为 engine 时，后台自动合并的策略：none（不自动合并）、
                      simple（简单分层）、tiered 或 leveled（默认 none）
@@ -51,9 +52,11 @@ const USAGE: &str = "\
   --wal MODE         被测对象为 engine 时的 WAL：off（不写 WAL）、on（每次写入追加到 WAL，
                      不同步）、sync（每次写入追加并同步，返回时已落盘）（默认 off）
   --regions N        被测对象为 store 时，按 key 均匀切成几个 region（默认 1）
-  --budget MODE      被测对象为 store 时，memtable 上限与块缓存怎样分给各 region：
-                     per-region（每个 region 一整份，总量随 region 数涨）、
-                     split（整份按 region 数平分，总量与单个引擎相同）（默认 per-region）
+  --budget MODE      被测对象为 store 时，memtable 上限与块缓存给多少：
+                     per-region（总量随 region 数涨：每个 region 一整份 memtable 上限，
+                     共用的块缓存是一整份乘以 region 数）、
+                     split（总量与单个引擎相同：memtable 上限按 region 数平分，
+                     共用的块缓存是一整份）（默认 per-region）
   --hot-key-percent N  readhot 负载里热点占全部 key 的百分之几，热点是编号最小的一段 key
                      （1 到 100，默认 10）
   --hot-op-percent N   readhot 负载里落在热点上的请求占百分之几（0 到 100，默认 90）

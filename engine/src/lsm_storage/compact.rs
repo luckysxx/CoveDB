@@ -547,7 +547,7 @@ mod tests {
     use super::super::LsmStorageOptions;
     use super::super::tests::{
         TestStorage, add_l0_sst, assert_manifest_matches_state, get_str, open_with_options,
-        open_without_auto_freeze, scan_all, set_level_ssts, state_ids,
+        open_with_resources, open_without_auto_freeze, scan_all, set_level_ssts, state_ids,
     };
     use super::*;
     use crate::compaction::leveled::LeveledOptions;
@@ -555,7 +555,7 @@ mod tests {
     use crate::compaction::tiered::TieredOptions;
     use crate::iterators::StorageIterator;
     use crate::iterators::vec_iterator::{collect_all, expected};
-    use crate::test_util::{run_with_deadline, run_with_slow_deadline};
+    use crate::test_util::{no_cache_resources, run_with_deadline, run_with_slow_deadline};
     use std::ops::Bound;
 
     // 测试里手工写的 SST 编号从 101 起，避开引擎自己分配的编号（从 1 开始）：
@@ -932,15 +932,17 @@ mod tests {
     // 块缓存关掉，保证读的确实是已经被删掉文件名的那些文件。
     #[test]
     fn open_scan_finishes_after_old_files_are_deleted() {
-        let storage = open_with_options(LsmStorageOptions {
-            memtable_size_limit: usize::MAX,
-            block_size: 64,
-            block_cache_size: 0,
-            target_sst_size: 1024,
-            max_levels: 3,
-            compaction: CompactionOptions::NoCompaction,
-            enable_wal: false,
-        });
+        let storage = open_with_resources(
+            LsmStorageOptions {
+                memtable_size_limit: usize::MAX,
+                block_size: 64,
+                target_sst_size: 1024,
+                max_levels: 3,
+                compaction: CompactionOptions::NoCompaction,
+                enable_wal: false,
+            },
+            no_cache_resources(),
+        );
         let keys = numbered_keys(100);
         let pairs: Vec<(&str, &str)> = keys.iter().map(|key| (key.as_str(), "value")).collect();
         flush_records(&storage, &pairs[..50]);
@@ -978,7 +980,6 @@ mod tests {
         open_with_options(LsmStorageOptions {
             memtable_size_limit: usize::MAX,
             block_size: 64,
-            block_cache_size: 1 << 20,
             target_sst_size: 1024,
             max_levels: 3,
             compaction,

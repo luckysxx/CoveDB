@@ -14,6 +14,7 @@
 
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::Arc;
 
 use lsm::compaction::CompactionOptions;
 use lsm::compaction::simple_leveled::SimpleLeveledOptions;
@@ -21,6 +22,7 @@ use lsm::db::Db;
 use lsm::error::{Error, Result};
 use lsm::iterators::StorageIterator;
 use lsm::lsm_storage::{LsmStorageOptions, WriteBatchRecord, WriteOptions};
+use lsm::resources::{SharedOptions, SharedResources};
 
 use crate::region::{RegionId, RegionMeta, region_state_key};
 
@@ -59,8 +61,11 @@ pub struct MetaStore {
 
 impl MetaStore {
     /// 在 `path` 打开元数据库；目录不存在就新建一个空的。
+    ///
+    /// 元数据库有自己的一份共享资源，不与 region 共用：它的读写不占 region 的块缓存，
+    /// 以后也不算进 memtable 的总额度、不和 region 的 flush 排在一起。
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Db::open(path, meta_options())?;
+        let db = Db::open(path, meta_options(), meta_resources())?;
         Ok(Self { db })
     }
 
@@ -146,16 +151,23 @@ impl MetaStore {
     }
 }
 
+/// 元数据库自己的共享资源：数据只有每个 region 一百字节左右，不要块缓存。
+fn meta_resources() -> Arc<SharedResources> {
+    Arc::new(SharedResources::new(SharedOptions {
+        block_cache_size: 0,
+        ..SharedOptions::default()
+    }))
+}
+
 /// 元数据库用的引擎选项。
 ///
-/// 数据只有每个 region 一百字节左右，所以 memtable 与文件都很小，不要块缓存。
+/// 数据只有每个 region 一百字节左右，所以 memtable 与文件都很小。
 /// 要开 compaction：每次关闭都会把 memtable 写成一个 L0 文件，不合并的话 L0 会随着重启
 /// 越积越多。只有一层，合并进去时墓碑与被删的记录一起丢掉。
 fn meta_options() -> LsmStorageOptions {
     LsmStorageOptions {
         memtable_size_limit: 64 * 1024,
         block_size: 4096,
-        block_cache_size: 0,
         target_sst_size: 64 * 1024,
         max_levels: 1,
         compaction: CompactionOptions::SimpleLeveled(SimpleLeveledOptions {
