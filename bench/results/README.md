@@ -59,3 +59,5 @@ done
 | [2026-10-21-wal.md](2026-10-21-wal.md) | WAL 的代价（电池供电）：每次写入多一次 `write`（约 1 µs），单线程写入慢五到七倍，写放大多 1.10；不合并时读不变；有合并时写入变慢让合并跟得上，形状改变，SST 的写放大与读也跟着变；每次都同步时每秒 362 次；真实进程崩溃（SIGKILL）后完成了的写入一条不少 |
 | [2026-10-22-write-batch-and-checksums.md](2026-10-22-write-batch-and-checksums.md) | 写批次、group commit 与 SST 校验和：16 个线程的同步写入从每秒约 270 次到约 2100 次，每次 fsync 带走约"线程数 ÷ 2"个写入；拿着锁做 fsync 的第一版只到一半；100 条一批的同步写入快 93 倍，10 条一批让不同步写入的锁竞争基本消失；读多一次 crc32，慢 5～12%，文件大 0.1% |
 | [2026-11-28-r02-before.md](2026-11-28-r02-before.md) | R02 之前（共享资源之前）的多 region 对照，另有 [CSV](2026-11-28-r02-before.csv)：平分块缓存时热点读慢约三成五、读盘从 0.24 块升到 0.70～0.77 块；线程数是 region 数的两倍加 3，空闲 CPU 随之线性增长，64 个 region 时约占一个核的 3%；均匀写入下平分 memtable 的写放大不变 |
+| [真实 flush 回调接入前](2026-12-08-flush-callback-before.md) 与 [参考实现](2026-12-08-flush-callback-after.md) | 4 个 region 的写入与空闲冒烟，两侧均为每库一个 flush 线程 |
+| [共享 flush 池接线前](2026-12-08-r02-shared-flush-before.md) 与 [参考实现](2026-12-08-r02-shared-flush-after.md) | 4 个数据 region，空闲段进程线程数 11 → 8 |
