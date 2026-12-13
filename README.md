@@ -26,7 +26,7 @@ A learning-oriented LSM-tree storage engine in Rust, built on the skeleton of [m
   - 块内的 key 相对块首做前缀压缩。
   - 每个数据块、索引、Bloom filter 各带一个 crc32。
   - WAL 与 manifest 的每条记录带长度和 crc32。
-  - SST 带格式版本号，仍能读没有校验和的旧版本。
+  - SST 打开时检查格式版本，兼容范围见[磁盘格式](docs/on-disk-format.md#版本与兼容)。
 - **多 region**（[`lsm-store`](store/src/lib.rs)）：把 key 空间切成多个 region，每个 region 是一个独立的引擎。
   - 服务端 `Store`：region 记录存在另一个引擎做的元数据库里，建库时按切分点预分裂，打开时检查覆盖、清理墓碑与残留目录；`get`、`put`、`delete`、`write_batch`、`scan` 每个请求只针对一个 region，带版本号与范围检查，扫描每次返回最多 `limit` 条。
   - 客户端 `Router`：按需加载的 region 缓存，缓存过期时修正后重试；写批次按 region 拆开；跨 region 的扫描器（标准库的 `Iterator`）一批批地要、按 key 接起来。
@@ -50,7 +50,7 @@ A learning-oriented LSM-tree storage engine in Rust, built on the skeleton of [m
   - 16 个线程的同步写入从每秒约 270 次提高到约 2100 次。
 - **leveled 的 trivial move**（[笔记](notes/12-leveled-compaction.md)）：上层的文件与下层没有重叠时只改 manifest，不复制数据。几个互不重叠的 L0 文件也能一起挪。顺序写入时，写放大从 1.87 降到 0.95。
 - **单独的错误类型**：引擎返回手写的 `Error` 枚举（`Io`、`Corruption`、`IncompatibleOptions`、`InvalidArgument`），不用 `anyhow`。超过 65535 字节的 key 或 value 返回错误，而不是写出读不回来的文件。
-- **SST 的格式版本**：SST 末尾带版本号。加校验和时升到版本 2，仍能读版本 1。
+- **SST 的格式版本**：SST 末尾带版本号，当前读取规则见[版本与兼容](docs/on-disk-format.md#版本与兼容)。
 - **多 region**（[笔记](notes/r01-multi-region-engine.md)）：mini-lsm 没有这一部分，做法对照 TiKV。
   - 引擎不改、不知道自己的范围；范围、版本号记在 region 一层，检查版本号、检查 key 与读写在 region 的同一次持锁里完成。
   - 错误分三类：缓存过期（版本不匹配、region 不存在）由路由层修正后重发；路由出错（key 不在 region 里）与存储错误不重试。
@@ -98,7 +98,7 @@ cargo run --release -p lsm-bench -- --target engine --compaction leveled --wal o
 | [cli](cli) | `lsm-cli` | 交互式命令行程序 | [main.rs](cli/src/main.rs)、[command.rs](cli/src/command.rs)、[execute.rs](cli/src/execute.rs) |
 | [bench/results](bench/results) | | 每次基准运行的记录 | [记录方式与列表](bench/results/README.md) |
 | [notes](notes) | | 设计笔记（中文） | [阅读索引与全景图](notes/README.md) |
-| [docs](docs) | | 工程文档：架构（模块、线程、锁、调用链与不变量）、磁盘格式 | [architecture.md](docs/architecture.md)、[on-disk-format.md](docs/on-disk-format.md) |
+| [docs](docs/README.md) | | 工程文档 | [主题入口](docs/README.md)：多 region、单引擎、并发、恢复和磁盘格式 |
 
 单元测试写在被测代码所在文件末尾的 `tests` 子模块里，每个测试上方用一行注释说明检查的是哪条性质。
 
@@ -131,14 +131,14 @@ cargo run --release -p lsm-bench -- --target engine --compaction leveled --wal o
 
 - **覆盖写时可能读到更旧的值**：crossbeam 的 `SkipMap::insert` 替换已有的 key 时，先删旧节点、再插新节点，中间有一段时间这个 key 不在表里。这时读者会往冻结的表和 SST 里找，读到更旧的值。实测可以复现。根本的解法是 MVCC：key 带上时间戳，跳表只插入、不替换。
 - **写批次只做到崩溃原子**：并发的读者可能看到半批。可见原子要等写入带上序号。
-- **出错之后不停写**：后台 flush 或合并持续失败时只打印错误，仍然接受写入；`close` 之后也仍然接受写入（不会落盘）。WAL 写到一半失败（例如磁盘满）会留下半条记录；manifest 的 `write` 成功而同步失败时，flush 线程会重试。这两种情况都会让下次打开时被当作损坏。正确的做法是像 RocksDB 的 background error 那样，出错后停止写入。
+- **出错之后不停写**：后台 flush 失败时退避重试，提交 MANIFEST 失败后停止这个库的 flush，合并失败时只打印错误，但都仍然接受写入；`close` 之后也仍然接受写入（不会落盘）。WAL 写到一半失败（例如磁盘满）会留下半条记录；MANIFEST 写入或同步失败后，该句柄会拒绝后续追加。正确的做法是像 RocksDB 的 background error 那样，出错后停止写入。
 
 **多 region**
 
-- 每个 region 的引擎各起自己的 flush、合并线程，各有一份块缓存，region 多了资源成倍增加（计划在 R02 改为共享）。
+- 块缓存（R02 第 1b 步）与 flush 线程（第 2b 步，固定大小的共享池，失败按位置退避重试或停止）已由全部 region 共用；自动合并线程及 memtable 额度仍按 region 分配。
 - 还不能分裂：region 只在建库时按切分点切出（计划在 R03 做）。
 - 跨 region 的写批次拆开写，组与组之间不原子；跨 region 的扫描不是一致快照。两者都要等事务层。
-- 路由层与 `Store` 在同一个进程里，重试是固定次数、不退避；`lsm-bench` 与 `lsm-cli` 还只用单个引擎。
+- 路由层与 `Store` 在同一个进程里，重试是固定次数、不退避；`lsm-cli` 还只用单个引擎。
 
 **持久性的验证范围**
 
@@ -159,7 +159,7 @@ cargo run --release -p lsm-bench -- --target engine --compaction leveled --wal o
 
 方向大致如下，不设日期：
 
-1. **多 region 的其余部分**：多个 region 共享块缓存与后台线程（R02），按范围分裂、子 region 共享父 region 的 SST（R03）。
+1. **多 region 的其余部分**：多个 region 共享后台线程与 memtable 额度（R02，块缓存已共享），按范围分裂、子 region 共享父 region 的 SST（R03）。
 2. **MVCC**（对应 mini-lsm 第三周，笔记 L16～L22）：带时间戳的 key、提交时间戳与多版本、快照读、watermark 与旧版本回收、事务的私有工作区与原子提交、可串行化校验、compaction filter。上面三个问题会随之一起解决：半批可见、覆盖写读到旧值、写锁竞争。届时还会一起设计“分配序号、合并 `write`、并发插入跳表”，对照 RocksDB 的 pipelined write。
 3. **补齐持久性**：出错后停止写入、`close` 之后拒绝写入，以及分层的验证：正常重开、进程内故障注入、真实进程崩溃、残尾与损坏、模拟断电。之后再加可选的宽松恢复模式。
 4. **性能**：写入停顿、flush 之后叫醒合并线程、把 manifest 的写入移出大锁、合并读取不进块缓存。

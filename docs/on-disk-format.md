@@ -4,7 +4,7 @@
 
 本文描述的是 2026-12-01 的代码，此时 SST 的格式版本是 3，MANIFEST 的格式版本是 1。文中的字节示例来自用 `lsm-cli` 实际生成的文件。改动下文的任何格式时，要一起改本文。
 
-格式为什么这样设计，见设计笔记 [L04 数据块](../notes/04-block-format.md)、[L05 SST](../notes/05-sst-format.md)、[L08 Bloom filter 与前缀压缩](../notes/08-bloom-filter-and-prefix-compression.md)、[L13 manifest](../notes/13-manifest.md)、[L14 WAL](../notes/14-wal.md)、[L15 写批次与校验和](../notes/15-write-batch-and-checksums.md)、[R02 共享资源](../notes/r02-shared-resources.md)（文件的唯一 ID、目录式布局、manifest 的文件头与兼容规则）。这些文件在什么时候写、什么时候删，见[架构](architecture.md#换状态的协议)。
+格式为什么这样设计，见设计笔记 [L04 数据块](../notes/04-block-format.md)、[L05 SST](../notes/05-sst-format.md)、[L08 Bloom filter 与前缀压缩](../notes/08-bloom-filter-and-prefix-compression.md)、[L13 manifest](../notes/13-manifest.md)、[L14 WAL](../notes/14-wal.md)、[L15 写批次与校验和](../notes/15-write-batch-and-checksums.md)、[R02 共享资源](../notes/r02-shared-resources.md)（文件的唯一 ID、目录式布局、manifest 的文件头与兼容规则）。这些文件在什么时候写、什么时候删，见[提交与恢复](recovery.md#换状态的协议)。
 
 ## 通用约定
 
