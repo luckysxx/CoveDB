@@ -66,7 +66,7 @@ region 数会一直变大：分裂让 region 变多；到了分布式阶段，re
 
 ### 停下一个 region：在途计数与停止标志
 
-分裂、删除 region、关闭管理者都需要"这个 region 不再接新活，正在做的做完"：比如分裂正在给父 region 的文件建硬链接时，后台还在给它写 SST 或换掉旧文件，子 region 拿到的文件集合就不对。
+分裂、删除 region、关闭管理者都需要"这个 region 不再接新活，正在做的做完"：比如分裂正在登记父 region 的文件时，后台还在给它写 SST 或换掉旧文件，子 region 拿到的文件集合就不对。
 
 排队中的消息无害（见上），危险的是正在执行的任务。用一个在途计数：开始时加一，结束时减一，减到零时唤醒等待者；要停的一方 `while running > 0 { wait }`。等待的是发起分裂或关闭的那个线程，这种操作很少，阻塞着等就行，不需要异步。
 
@@ -223,7 +223,7 @@ manifest 原来只记文件编号，重启时按编号拼出文件名再打开�
 - **最大的**：一次腾出最多内存（mito2）。
 - **最老的**：最早开始写、一直没 flush 的（TiKV 默认 `write_buffer_flush_oldest_first = true`）。
 
-只挑最大的会漏掉又小又冷的 region：它攒不满单个上限、也轮不到全局挑选，于是永远不 flush。它的 WAL 一直删不掉（WAL 要等 flush 之后才能删，见 [L14](14-wal.md)），重启时每次重放；到了分布式阶段，是 Raft 日志一直截不掉。几百个这样的 region 加起来，还会占住总额度里不小的一块。只挑最老的则对大的那头不敏感，最老的可能很小、腾不出多少。mito2 两者都用：距上次 flush 超过 `auto_flush_interval` 的先 flush（按时间兜底），其余按大小从大到小。
+只挑最大的会漏掉又小又冷的 region：它攒不满单个上限、也轮不到全局挑选，于是永远不 flush。它的 WAL 一直删不掉（WAL 要等 flush 之后才能删，见 [L14](14-wal.md)），重启时每次重放；在用 Raft 复制的系统里，是 Raft 日志一直截不掉；WAL 放在对象存储上时，是旧的 WAL 对象一直删不掉。几百个这样的 region 加起来，还会占住总额度里不小的一块。只挑最老的则对大的那头不敏感，最老的可能很小、腾不出多少。mito2 两者都用：距上次 flush 超过 `auto_flush_interval` 的先 flush（按时间兜底），其余按大小从大到小。
 
 ### 计数与水位
 
@@ -234,7 +234,7 @@ manifest 原来只记文件编号，重启时按编号拼出文件名再打开�
 ## 不放进本篇的
 
 - **打开的文件数。** 每个 SST 一直开着一个文件句柄（`FileObject` 持有 `File`），region 与文件多了会碰到进程的文件数上限（macOS 终端默认软上限约 256）。RocksDB 用 `max_open_files` 加表缓存管理。
-- **每个 region 一份 WAL。** 同步写各自 fsync，group commit 只能在一个 region 内攒批。分布式阶段 Raft 日志就是 WAL，各 region 的引擎关掉自己的 WAL（TiKV 的 tablet 就是这样）。
+- **每个 region 一份 WAL。** 同步写各自 fsync，group commit 只能在一个 region 内攒批。用 Raft 复制的系统里 Raft 日志就是 WAL，各 region 的引擎关掉自己的 WAL（TiKV 的 tablet 就是这样）；WAL 放在对象存储上时，可以把多个 region 的写入攒进同一个对象（本项目在列存与 HTAP 阶段换成对象存储 WAL 时处理）。
 - 合并的优先级、块缓存分片、调度器的锁竞争：性能优化，留 TODO。
 
 ### flush 回调怎样找到自己的引擎

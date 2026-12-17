@@ -136,7 +136,7 @@ db/
 | --- | --- | --- | --- | --- |
 | R01 | [多 region 的引擎：路由与 region 表](r01-multi-region-engine.md) | 已有正文 | 为什么每个 region 一个 LSM；region 记录与元数据库（另一个 `Db`）、与目录的先后、`BTreeMap` 查找、版本号与范围检查、三类错误、跨 region 的写批次（服务端拒绝、客户端拆开）、服务端分批扫描与客户端扫描器、路由层的缓存与重试、放在 engine 之上的新 crate；TiKV 与 GreptimeDB 对照 | 无对应章节 |
 | R02 | [多个 region 共享资源](r02-shared-resources.md) | 部分已整理 | 共享块缓存、固定线程与引擎级并发上限（对照 GreptimeDB #9932）、全局 memtable 内存上限 | 无对应章节 |
-| R03 | [region 分裂](r03-region-split.md) | 未教学 | 只改元数据、共享父 region 的 SST、按范围过滤、版本号、分裂到一半崩溃 | 无对应章节 |
+| R03 | [region 分裂](r03-region-split.md) | 未教学 | 只改元数据、子 region 的 manifest 引用父 region 的文件、按范围过滤、版本号、分裂到一半崩溃；放在多节点阶段，依赖文件 GC | 无对应章节 |
 | R04 | [并发模型：线程池、worker 与异步 Rust](r04-concurrency-model.md) | 未教学 | R01～R03 之后的优化：可关闭的线程池与优先级、按 region 映射的 worker 与攒批、异步运行时与阻塞任务、异步限流；用基准比较改动前后 | 无对应章节 |
 
 ## MVCC
