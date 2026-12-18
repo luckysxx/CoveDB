@@ -1,1 +1,12 @@
 /target
+.DS_Store
+**/.idea/
+**/.vscode/
+**/.claude/
+**/.cursor/
+**/.codex/
+
+# 本地协作配置与只读参考源码（不纳入公开仓库）
+/AGENTS.md
+/CLAUDE.md
+/references/

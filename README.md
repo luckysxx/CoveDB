@@ -1,8 +1,8 @@
-# rust-lsm
+# CoveDB
 
-A learning-oriented LSM-tree storage engine in Rust, built on the skeleton of [mini-lsm](https://github.com/skyzh/mini-lsm). It has a memtable, SSTs with Bloom filters and per-block checksums, four compaction strategies (none, simple leveled, tiered, leveled with trivial moves), an incremental MANIFEST, and a per-memtable WAL with group commit. Recovery after a real process crash (SIGKILL) is tested. A benchmark driver measures throughput, latency percentiles, and write / read / space amplification, and every significant change comes with a recorded run. Design notes are written in Chinese. This is a study project and is not meant for production use.
+CoveDB (formerly `rust-lsm`) is a Rust database project evolving into an object-storage-native minimal distributed HTAP database, where S3-compatible object storage holds the authoritative data and columnar files are derived from the same source. It is currently at Stage 0: a multi-region LSM-tree storage engine built on the skeleton of [mini-lsm](https://github.com/skyzh/mini-lsm), featuring a memtable, SSTs with Bloom filters and per-block checksums, four compaction strategies (none, simple leveled, tiered, leveled with trivial moves), an incremental MANIFEST, a per-memtable WAL with group commit, and multi-region routing with shared resources. Recovery after a real process crash (SIGKILL) is tested. A benchmark driver measures throughput, latency percentiles, and write / read / space amplification, and every significant change comes with a recorded run. Design notes are written in Chinese. Not meant for production use.
 
-一个学习用的 LSM 存储引擎，用 Rust 写，以 [mini-lsm](https://github.com/skyzh/mini-lsm) 为骨架，按它的前两周推进。每一步都附带基准记录和设计笔记。笔记写的不只是怎样实现，还有为什么这样做、有哪些取舍、和 RocksDB、GreptimeDB mito2 的对照。不用于生产。
+CoveDB（原名 `rust-lsm`）是一个用 Rust 写的数据库项目，目标是以对象存储为底的最小分布式 HTAP 数据库（路线见 [ROADMAP.md](ROADMAP.md)）。当前处于阶段 0：以 [mini-lsm](https://github.com/skyzh/mini-lsm) 为骨架搭建的多 region LSM 存储引擎。每一步都附带基准记录和设计笔记，记录实现背后的原因、取舍，以及与 RocksDB、GreptimeDB mito2、TiKV 等开源实现的对照。不用于生产。
 
 ## 现在能做什么
 
