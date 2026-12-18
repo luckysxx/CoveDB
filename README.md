@@ -1,8 +1,8 @@
 # CoveDB
 
-CoveDB (formerly `rust-lsm`) is a Rust database project evolving into an object-storage-native minimal distributed HTAP database, where S3-compatible object storage holds the authoritative data and columnar files are derived from the same source. It is currently at Stage 0: a multi-region LSM-tree storage engine built on the skeleton of [mini-lsm](https://github.com/skyzh/mini-lsm), featuring a memtable, SSTs with Bloom filters and per-block checksums, four compaction strategies (none, simple leveled, tiered, leveled with trivial moves), an incremental MANIFEST, a per-memtable WAL with group commit, and multi-region routing with shared resources. Recovery after a real process crash (SIGKILL) is tested. A benchmark driver measures throughput, latency percentiles, and write / read / space amplification, and every significant change comes with a recorded run. Design notes are written in Chinese. Not meant for production use.
+CoveDB (formerly `rust-lsm`) is a Rust database project evolving into an object-storage-native minimal distributed HTAP database, where S3-compatible object storage holds the authoritative data and columnar files are derived from the same source. It is currently at Stage 0: a multi-region LSM-tree storage engine written from scratch, featuring a memtable, SSTs with Bloom filters and per-block checksums, four compaction strategies (none, simple leveled, tiered, leveled with trivial moves), an incremental MANIFEST, a per-memtable WAL with group commit, and multi-region routing with shared resources. Recovery after a real process crash (SIGKILL) is tested. A benchmark driver measures throughput, latency percentiles, and write / read / space amplification, and every significant change comes with a recorded run. Design notes are written in Chinese. Not meant for production use.
 
-CoveDB（原名 `rust-lsm`）是一个用 Rust 写的数据库项目，目标是以对象存储为底的最小分布式 HTAP 数据库（路线见 [ROADMAP.md](ROADMAP.md)）。当前处于阶段 0：以 [mini-lsm](https://github.com/skyzh/mini-lsm) 为骨架搭建的多 region LSM 存储引擎。每一步都附带基准记录和设计笔记，记录实现背后的原因、取舍，以及与 RocksDB、GreptimeDB mito2、TiKV 等开源实现的对照。不用于生产。
+CoveDB（原名 `rust-lsm`）是一个用 Rust 写的数据库项目，目标是以对象存储为底的最小分布式 HTAP 数据库（路线见 [ROADMAP.md](ROADMAP.md)）。当前处于阶段 0：一个从零编写的多 region LSM 存储引擎。每一步都附带基准记录和设计笔记，记录实现背后的原因、取舍，以及与 RocksDB、GreptimeDB mito2、TiKV 等开源实现的对照。不用于生产。
 
 ## 现在能做什么
 
@@ -32,9 +32,9 @@ CoveDB（原名 `rust-lsm`）是一个用 Rust 写的数据库项目，目标是
   - 客户端 `Router`：按需加载的 region 缓存，缓存过期时修正后重试；写批次按 region 拆开；跨 region 的扫描器（标准库的 `Iterator`）一批批地要、按 key 接起来。
 - **工具**：基准驱动 `lsm-bench`，以及交互式命令行程序 `lsm-cli`。
 
-## 在 mini-lsm 之上做了什么
+## 设计上的取舍
 
-整体结构沿用 mini-lsm：memtable、块与 SST、归并游标、三种合并策略、manifest、WAL、写批次与校验和。下面是与它不同、或者它没有的部分。
+memtable、块与 SST、归并游标、合并策略、manifest、WAL 是 LSM 的通用部件。下面列出本项目自己的做法，以及教学实现里通常没有的部分。
 
 - **基准驱动与放大计数**（[笔记](notes/01-benchmark-plan-and-amplification.md)）：
   - 引擎内部有一组计数器：用户写入的字节、WAL 字节、flush 与合并写出的字节、每次点查进入几个 SST、读了几个块、Bloom filter 挡掉了几次。
@@ -51,7 +51,7 @@ CoveDB（原名 `rust-lsm`）是一个用 Rust 写的数据库项目，目标是
 - **leveled 的 trivial move**（[笔记](notes/12-leveled-compaction.md)）：上层的文件与下层没有重叠时只改 manifest，不复制数据。几个互不重叠的 L0 文件也能一起挪。顺序写入时，写放大从 1.87 降到 0.95。
 - **单独的错误类型**：引擎返回手写的 `Error` 枚举（`Io`、`Corruption`、`IncompatibleOptions`、`InvalidArgument`），不用 `anyhow`。超过 65535 字节的 key 或 value 返回错误，而不是写出读不回来的文件。
 - **SST 的格式版本**：SST 末尾带版本号，当前读取规则见[版本与兼容](docs/on-disk-format.md#版本与兼容)。
-- **多 region**（[笔记](notes/r01-multi-region-engine.md)）：mini-lsm 没有这一部分，做法对照 TiKV。
+- **多 region**（[笔记](notes/r01-multi-region-engine.md)）：做法对照 TiKV 与 GreptimeDB mito2。
   - 引擎不改、不知道自己的范围；范围、版本号记在 region 一层，检查版本号、检查 key 与读写在 region 的同一次持锁里完成。
   - 错误分三类：缓存过期（版本不匹配、region 不存在）由路由层修正后重发；路由出错（key 不在 region 里）与存储错误不重试。
   - 扫描的接口是"一个请求、一批记录"，服务端不保留游标，以后中间隔上网络也不用改；进度与缓冲都在客户端的扫描器里。
@@ -170,6 +170,6 @@ cargo run --release -p lsm-bench -- --target engine --compaction leveled --wal o
 
 ## 致谢与许可证
 
-骨架与章节顺序来自 Alex Chi 的 [mini-lsm](https://github.com/skyzh/mini-lsm)（Apache-2.0）。设计对照主要参考 RocksDB、LevelDB 与 GreptimeDB 的 mito2。
+早期知识点的学习顺序参考了 Alex Chi 的 [mini-lsm](https://github.com/skyzh/mini-lsm) 教程，代码为独立编写。设计对照主要参考 RocksDB、LevelDB、TiKV 与 GreptimeDB 的 mito2。
 
 本项目以 [Apache License 2.0](LICENSE) 发布。

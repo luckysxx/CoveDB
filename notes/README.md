@@ -1,6 +1,6 @@
 # LSM 引擎的实现笔记
 
-本组笔记讲怎样用 Rust 写一个 LSM 存储引擎，以 mini-lsm 为骨架对照，按它的三周顺序推进。这里只放 LSM 具体实现的内容；换一种引擎仍然成立的知识（文件与持久化、页缓存、提交与恢复、并发）在另一个仓库 [go-btree-kv](https://github.com/luckysxx/go-btree-kv) 的[笔记](https://github.com/luckysxx/go-btree-kv/blob/main/notes/README.md)里（随一个 Go 写的 CoW B+Tree 引擎），文中写作“存储笔记”加链接。“Rust 笔记《标题》”“知识库笔记《标题》”指作者另外的笔记，尚未公开。这些引用只是延伸阅读，各篇不读它们也能看懂。
+本组笔记讲怎样用 Rust 写一个 LSM 存储引擎。前两周的知识点顺序参考 mini-lsm，之后按 [ROADMAP.md](../ROADMAP.md) 推进；各篇里的 mini-lsm 只作对照。这里只放 LSM 具体实现的内容；换一种引擎仍然成立的知识（文件与持久化、页缓存、提交与恢复、并发）在另一个仓库 [go-btree-kv](https://github.com/luckysxx/go-btree-kv) 的[笔记](https://github.com/luckysxx/go-btree-kv/blob/main/notes/README.md)里（随一个 Go 写的 CoW B+Tree 引擎），文中写作“存储笔记”加链接。“Rust 笔记《标题》”“知识库笔记《标题》”指作者另外的笔记，尚未公开。这些引用只是延伸阅读，各篇不读它们也能看懂。
 
 每篇标题下有一行状态：已有正文（讲解完整）、部分已整理（有些项只列了要点，标"（未展开）"）、未教学（只有大纲，对应的功能还没有实现）。
 
