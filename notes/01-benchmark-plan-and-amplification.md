@@ -6,7 +6,7 @@
 
 LSM 里很多机制不改变读出来的结果，只改变代价：去掉 Bloom filter，所有测试照样通过，只是查不存在的 key 变慢；三种 compaction 策略读到的数据完全相同，差别只在磁盘被写了多少遍、占了多少空间。这类机制有没有用、值不值它的代价，测试回答不了，只能靠数字。
 
-LSM 的代价通常用三种放大描述（定义见存储笔记[B+Tree 与 LSM](https://github.com/luckysxx/go-btree-kv/blob/main/notes/06-storage-comparisons/03-btree-and-lsm.md)），三者互相牵制。要比较两种做法，就要在同一份固定的负载下把它们量出来。性能测量的一般方法（吞吐、延迟分位数、可复现的记录、常见错误）见验证与观测笔记《性能基线》，本篇只讲 LSM 特有的部分。
+LSM 的代价通常用三种放大描述（定义见存储笔记[B+Tree 与 LSM](https://github.com/luckysxx/go-btree-kv/blob/main/notes/06-storage-comparisons/03-btree-and-lsm.md)），三者互相牵制。要比较两种做法，就要在同一份固定的负载下把它们量出来。性能测量的一般方法（吞吐、延迟分位数、可复现的记录、常见错误）见知识库笔记《性能基线》，本篇只讲 LSM 特有的部分。
 
 ## 负载与它能看出什么
 
