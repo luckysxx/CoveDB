@@ -19,8 +19,18 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskOutcome {
     Done,
+    /// 本次执行已取得进展且还有后续工作，立刻排回就绪队尾让其他 region 先跑。
+    Reschedule,
     Retry,
     Stop,
+}
+
+/// 回调结束后调度器要做的下一次排队动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextSchedule {
+    None,
+    Immediate,
+    Delayed(Duration),
 }
 
 /// 重试延迟的上限是初始间隔的这么多倍。
@@ -51,32 +61,41 @@ struct RegionTaskState {
 }
 
 impl RegionTaskState {
-    /// 在登记锁内处理一次回调的结果。只有本次取得排队资格时才返回延迟。
+    /// 在登记锁内处理一次回调的结果，返回下一次如何排队。
     ///
     /// - `Done`：清掉退避，下次失败从初始间隔重新算。
+    /// - `Reschedule`：清掉退避；未停止且尚无通知排队时登记 `queued` 并立刻排回队尾。
     /// - `Stop`：永久停止，之后的通知与重试都不再开工。
     /// - `Retry`：已停止或已有通知在排队时不再登记（排队的那条会负责下一次执行）；
     ///   否则算出新的延迟、登记 `queued` 并返回它。
     ///
     /// 这里只改状态，调用方持有登记锁并负责实际入队，因此不用起线程就能测试。
-    fn after_run(&mut self, outcome: TaskOutcome, initial: Duration) -> Option<Duration> {
+    fn after_run(&mut self, outcome: TaskOutcome, initial: Duration) -> NextSchedule {
         match outcome {
             TaskOutcome::Done => {
                 self.last_delay = Duration::ZERO;
-                None
+                NextSchedule::None
+            }
+            TaskOutcome::Reschedule => {
+                self.last_delay = Duration::ZERO;
+                if self.stopped || self.queued {
+                    return NextSchedule::None;
+                }
+                self.queued = true;
+                NextSchedule::Immediate
             }
             TaskOutcome::Stop => {
                 self.stopped = true;
-                None
+                NextSchedule::None
             }
             TaskOutcome::Retry => {
                 if self.stopped || self.queued {
-                    return None;
+                    return NextSchedule::None;
                 }
                 let delay = retry_delay(self.last_delay, initial);
                 self.last_delay = delay;
                 self.queued = true;
-                Some(delay)
+                NextSchedule::Delayed(delay)
             }
         }
     }
@@ -176,15 +195,30 @@ struct WorkQueue {
 }
 
 impl WorkQueue {
-    /// 与普通通知共用 queued 登记；定时等待时释放队列锁。
+    /// 与普通通知共用 queued 登记；先在任务锁内决定是否排队，再在队列锁内入队。
     fn complete(&self, task: &Arc<RegionTaskRegistration>, outcome: TaskOutcome) {
-        let mut state = task.state.lock().unwrap();
-        if let Some(delay) = state.after_run(outcome, task.retry_interval) {
-            let mut queue = self.state.lock().unwrap();
-            queue
-                .delayed
-                .push((Instant::now() + delay, Arc::downgrade(task)));
-            self.work_available.notify_all();
+        let schedule = {
+            let mut state = task.state.lock().unwrap();
+            state.after_run(outcome, task.retry_interval)
+        };
+        match schedule {
+            NextSchedule::None => {}
+            NextSchedule::Immediate => {
+                let mut queue = self.state.lock().unwrap();
+                if !queue.closed {
+                    queue.ready.push_back(Arc::clone(task));
+                    self.work_available.notify_one();
+                }
+            }
+            NextSchedule::Delayed(delay) => {
+                let mut queue = self.state.lock().unwrap();
+                if !queue.closed {
+                    queue
+                        .delayed
+                        .push((Instant::now() + delay, Arc::downgrade(task)));
+                    self.work_available.notify_all();
+                }
+            }
         }
     }
 
@@ -226,7 +260,8 @@ impl WorkQueue {
     }
 }
 
-// TODO(STO-49): 接入 compaction 池时抽出通用 WorkerPool，两个池分别配置 worker。
+// TODO(STO-49): flush 与 compaction 两个池目前都需要 region 登记与去重，先共用 Scheduler；
+// 出现不需要 region 登记的后台任务时再抽出通用 WorkerPool。
 /// 拥有队列和 worker 的线程池。释放时关闭队列，再逐个等待线程退出。
 pub(crate) struct Scheduler {
     queue: Arc<WorkQueue>,
@@ -234,8 +269,9 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
-    /// 启动 `worker_count` 个线程，数量必须大于零。创建线程失败时回收已启动的线程，返回 I/O 错误。
-    pub(crate) fn new(worker_count: usize) -> io::Result<Self> {
+    /// 启动 `worker_count` 个线程，数量必须大于零；线程命名为 `{name_prefix}-{index}`。
+    /// 创建线程失败时回收已启动的线程，返回 I/O 错误。
+    pub(crate) fn new(name_prefix: &str, worker_count: usize) -> io::Result<Self> {
         assert!(worker_count > 0, "调度器至少需要一个线程");
         let mut scheduler = Self {
             queue: Arc::default(),
@@ -245,7 +281,7 @@ impl Scheduler {
             let queue = Arc::clone(&scheduler.queue);
             // 中途起线程失败时，scheduler 的 Drop 会叫醒并回收已启动的线程。
             let worker = thread::Builder::new()
-                .name(format!("lsm-background-{index}"))
+                .name(format!("{name_prefix}-{index}"))
                 .spawn(move || worker_loop(&queue))?;
             scheduler.workers.push(worker);
         }
@@ -296,21 +332,24 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
 
-    // 每份共享资源按自己的配置启动 worker，默认配置启动一个。
+    // 每份共享资源按自己的配置启动 flush 与 compaction worker，默认各启动一个。
     #[test]
-    fn flush_pool_uses_configured_worker_count() {
+    fn pools_use_configured_worker_counts() {
         use crate::resources::{SharedOptions, SharedResources};
         use std::num::NonZeroUsize;
 
         let defaults = SharedResources::new(SharedOptions::default());
         assert_eq!(defaults.flush_pool().unwrap().workers.len(), 1);
+        assert_eq!(defaults.compaction_pool().unwrap().workers.len(), 1);
 
         for count in [2, 3] {
             let resources = SharedResources::new(SharedOptions {
                 flush_workers: NonZeroUsize::new(count).unwrap(),
+                compaction_workers: NonZeroUsize::new(count).unwrap(),
                 ..SharedOptions::default()
             });
             assert_eq!(resources.flush_pool().unwrap().workers.len(), count);
+            assert_eq!(resources.compaction_pool().unwrap().workers.len(), count);
         }
     }
 
@@ -325,31 +364,112 @@ mod tests {
         }
     }
 
-    // 重复失败只登记一次，成功清除退避，停止后不再重试。
+    // 重复失败只登记一次，成功与重排清除退避，停止后不再重排或重试。
     #[test]
     fn r02_retry_registration() {
         let initial = Duration::from_millis(50);
         let mut state = RegionTaskState::default();
-        assert_eq!(state.after_run(TaskOutcome::Retry, initial), Some(initial));
+        assert_eq!(
+            state.after_run(TaskOutcome::Retry, initial),
+            NextSchedule::Delayed(initial)
+        );
         assert!(state.queued);
-        assert_eq!(state.after_run(TaskOutcome::Retry, initial), None);
+        assert_eq!(
+            state.after_run(TaskOutcome::Retry, initial),
+            NextSchedule::None
+        );
         state.queued = false;
         assert_eq!(
             state.after_run(TaskOutcome::Retry, initial),
-            Some(initial * 2)
+            NextSchedule::Delayed(initial * 2)
         );
         state.queued = false;
-        assert_eq!(state.after_run(TaskOutcome::Done, initial), None);
+        assert_eq!(
+            state.after_run(TaskOutcome::Reschedule, initial),
+            NextSchedule::Immediate
+        );
+        assert!(state.queued);
         assert_eq!(state.last_delay, Duration::ZERO);
-        assert_eq!(state.after_run(TaskOutcome::Stop, initial), None);
+        // 已有通知排队时不再重复排入队尾。
+        assert_eq!(
+            state.after_run(TaskOutcome::Reschedule, initial),
+            NextSchedule::None
+        );
+        state.queued = false;
+        assert_eq!(
+            state.after_run(TaskOutcome::Done, initial),
+            NextSchedule::None
+        );
+        assert_eq!(state.last_delay, Duration::ZERO);
+        assert_eq!(
+            state.after_run(TaskOutcome::Stop, initial),
+            NextSchedule::None
+        );
         assert!(state.stopped);
-        assert_eq!(state.after_run(TaskOutcome::Retry, initial), None);
+        assert_eq!(
+            state.after_run(TaskOutcome::Reschedule, initial),
+            NextSchedule::None
+        );
+        assert_eq!(
+            state.after_run(TaskOutcome::Retry, initial),
+            NextSchedule::None
+        );
+    }
+
+    // A 返回 Reschedule 时排回队尾，已排队的 B 能在 A 的下一次执行前插队运行。
+    #[test]
+    fn reschedule_requeues_to_back_for_round_robin() {
+        run_with_deadline("时间片轮转排回队尾", || {
+            let scheduler = Scheduler::new("test", 1).unwrap();
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let (first_started_tx, first_started_rx) = mpsc::channel();
+            let (release_first_tx, release_first_rx) = mpsc::channel();
+            let release_first_rx = Mutex::new(release_first_rx);
+            let a_calls = Arc::new(AtomicUsize::new(0));
+            let a = Arc::new(RegionTaskRegistration::with_retry(
+                Duration::from_millis(50),
+                {
+                    let order = Arc::clone(&order);
+                    let a_calls = Arc::clone(&a_calls);
+                    move || {
+                        let call = a_calls.fetch_add(1, Ordering::Relaxed);
+                        order.lock().unwrap().push("A");
+                        if call == 0 {
+                            first_started_tx.send(()).unwrap();
+                            release_first_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(DEADLINE)
+                                .unwrap();
+                        }
+                        if call < 2 {
+                            TaskOutcome::Reschedule
+                        } else {
+                            TaskOutcome::Done
+                        }
+                    }
+                },
+            ));
+            let b = Arc::new(RegionTaskRegistration::new({
+                let order = Arc::clone(&order);
+                move || order.lock().unwrap().push("B")
+            }));
+
+            assert!(scheduler.submit(&a));
+            first_started_rx.recv_timeout(DEADLINE).unwrap();
+            // A 正在执行第 1 步时把 B 放入队列；A 完成后排到 B 后面。
+            assert!(scheduler.submit(&b));
+            release_first_tx.send(()).unwrap();
+
+            assert!(wait_until(|| order.lock().unwrap().len() == 4));
+            assert_eq!(*order.lock().unwrap(), vec!["A", "B", "A", "A"]);
+        });
     }
 
     // A 的重试尚未到期时，单个 worker 就能执行 B；停止 A 后旧通知不能重新开工。
     #[test]
     fn r02_retry_releases_worker() {
-        let scheduler = Scheduler::new(1).unwrap();
+        let scheduler = Scheduler::new("test", 1).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
         let a = Arc::new(RegionTaskRegistration::with_retry(
@@ -388,7 +508,7 @@ mod tests {
     #[test]
     fn worker_wakes_for_work_and_exits_when_idle() {
         run_with_deadline("唤醒并关闭调度器", || {
-            let scheduler = Scheduler::new(1).unwrap();
+            let scheduler = Scheduler::new("test", 1).unwrap();
             let (done_tx, done_rx) = mpsc::channel();
             let task = Arc::new(RegionTaskRegistration::new(move || {
                 done_tx.send(()).unwrap()
@@ -403,7 +523,7 @@ mod tests {
     #[test]
     fn queued_notifications_are_coalesced() {
         run_with_deadline("合并重复通知", || {
-            let scheduler = Scheduler::new(1).unwrap();
+            let scheduler = Scheduler::new("test", 1).unwrap();
             let (blocker, started, release) = gated_task();
             assert!(scheduler.submit(&blocker));
             started.recv_timeout(DEADLINE).unwrap();
@@ -427,7 +547,7 @@ mod tests {
     #[test]
     fn running_task_can_be_notified_again() {
         run_with_deadline("执行中再次通知", || {
-            let scheduler = Scheduler::new(1).unwrap();
+            let scheduler = Scheduler::new("test", 1).unwrap();
             let (task, started, release) = gated_task();
             assert!(scheduler.submit(&task));
             started.recv_timeout(DEADLINE).unwrap();
@@ -449,7 +569,7 @@ mod tests {
     #[test]
     fn stopped_task_skips_a_queued_notification() {
         run_with_deadline("跳过已停止的任务", || {
-            let scheduler = Scheduler::new(1).unwrap();
+            let scheduler = Scheduler::new("test", 1).unwrap();
             let (blocker, started, release) = gated_task();
             assert!(scheduler.submit(&blocker));
             started.recv_timeout(DEADLINE).unwrap();
@@ -474,7 +594,7 @@ mod tests {
     #[test]
     fn stop_waits_for_running_task_and_wakes_all_waiters() {
         run_with_deadline("等待在途任务归零", || {
-            let scheduler = Scheduler::new(1).unwrap();
+            let scheduler = Scheduler::new("test", 1).unwrap();
             let (task, started, release) = gated_task();
             assert!(scheduler.submit(&task));
             started.recv_timeout(DEADLINE).unwrap();
@@ -505,7 +625,7 @@ mod tests {
     #[test]
     fn pool_size_limits_parallel_work_across_regions() {
         run_with_deadline("限制整个池的并发", || {
-            let scheduler = Scheduler::new(2).unwrap();
+            let scheduler = Scheduler::new("test", 2).unwrap();
             let (first, first_started, first_release) = gated_task();
             let (second, second_started, second_release) = gated_task();
             assert!(scheduler.submit(&first));
@@ -527,7 +647,7 @@ mod tests {
     #[test]
     fn panicking_task_releases_its_running_slot() {
         run_with_deadline("回收失败任务的在途登记", || {
-            let scheduler = Scheduler::new(1).unwrap();
+            let scheduler = Scheduler::new("test", 1).unwrap();
             let broken = Arc::new(RegionTaskRegistration::new(|| panic!("假任务失败")));
             let completed = Arc::new(AtomicUsize::new(0));
             let next = Arc::new(RegionTaskRegistration::new({

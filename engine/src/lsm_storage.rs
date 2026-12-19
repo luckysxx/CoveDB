@@ -18,6 +18,8 @@
 
 mod compact;
 
+pub(crate) use compact::{CompactionAction, CompactionFailure};
+
 use std::collections::HashSet;
 use std::fs::File;
 use std::ops::Bound;
@@ -46,11 +48,14 @@ use crate::table::{FileMeta, FileObject, SsTable, SsTableBuilder, SsTableIterato
 use crate::wal;
 
 /// flush 失败的位置决定后台能否重做这一张表。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FlushStage {
     Prepare,
     Manifest,
-    Cleanup,
+    /// 新状态已提交（`wrote_sst` 表示这次是否向状态添加了新 SST），仅删除旧 WAL 失败。
+    Cleanup {
+        wrote_sst: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -89,8 +94,13 @@ impl FlushFailure {
             (FlushStage::Prepare, Error::Io(_)) => FlushAction::Retry,
             (FlushStage::Prepare, _) => FlushAction::Stop,
             (FlushStage::Manifest, _) => FlushAction::Stop,
-            (FlushStage::Cleanup, _) => FlushAction::Continue,
+            (FlushStage::Cleanup { .. }, _) => FlushAction::Continue,
         }
+    }
+
+    /// 这次失败是否发生在状态已提交之后，且确实向状态添加了新的 SST。
+    pub(crate) fn committed_sst(&self) -> bool {
+        matches!(self.stage, FlushStage::Cleanup { wrote_sst: true })
     }
 }
 
@@ -758,10 +768,14 @@ impl LsmStorage {
     ///
     /// 写文件或追加 manifest 失败时返回错误，状态不变，那张表仍然留在冻结列表里。
     pub fn force_flush_next_imm_memtable(&self) -> Result<()> {
-        self.flush_next().map_err(|failure| failure.error)
+        self.flush_next()
+            .map(|_| ())
+            .map_err(|failure| failure.error)
     }
 
-    pub(crate) fn flush_next(&self) -> std::result::Result<(), FlushFailure> {
+    /// 把最旧的一张冻结表落盘并提交状态。返回值表示这次是否向状态添加了新的 SST
+    /// （无冻结表或空冻结表被直接丢弃时为 `false`）。
+    pub(crate) fn flush_next(&self) -> std::result::Result<bool, FlushFailure> {
         // 同一时刻只做一次 flush：下面要先看"最旧的表是哪张"，最后再把它拿掉，
         // 这中间不能有另一次 flush 插进来。冻结不受影响，它只往列表的开头加。
         let _flush_lock = self.flush_lock.lock().unwrap();
@@ -770,7 +784,7 @@ impl LsmStorage {
         let snapshot = self.snapshot();
         let memtable = match snapshot.imm_memtables.last() {
             Some(memtable) => Arc::clone(memtable),
-            None => return Ok(()),
+            None => return Ok(false),
         };
 
         // 写文件：墓碑照常写进去，更旧的 SST 里可能还有这个 key 的值，要靠它盖住。
@@ -782,6 +796,7 @@ impl LsmStorage {
             .map_err(|e| FlushStage::Prepare.failure(e))?;
         assert!(ssts.len() <= 1, "不限大小时最多写出一个文件");
         let sst = ssts.pop();
+        let wrote_sst = sst.is_some();
         if let Some(sst) = &sst {
             self.stats.add_flush_bytes_written(sst.file_size());
             self.sync_dir()
@@ -799,10 +814,10 @@ impl LsmStorage {
             removed.is_some_and(|removed| Arc::ptr_eq(&removed, &memtable)),
             "flush 期间冻结列表的末尾变了"
         );
-        if sst.is_none() && !memtable.has_wal() {
+        if !wrote_sst && !memtable.has_wal() {
             // 空表没有写出文件，也没有要作废的 WAL：文件列表没变，不用记进 manifest。
             *self.state.write().unwrap() = Arc::new(new_state);
-            return Ok(());
+            return Ok(false);
         }
         let placement = if self.options.compaction.flush_to_l0() {
             Placement::L0
@@ -829,9 +844,9 @@ impl LsmStorage {
         // 删了文件、高水位还没记下时崩溃，这张表的写入就丢了。
         if memtable.has_wal() {
             std::fs::remove_file(wal_path(&self.path, memtable.id()))
-                .map_err(|e| FlushStage::Cleanup.failure(e))?;
+                .map_err(|e| FlushStage::Cleanup { wrote_sst }.failure(e))?;
         }
-        Ok(())
+        Ok(wrote_sst)
     }
 
     /// 把游标从当前位置走到头，按顺序写成一个或多个 SST 文件，返回它们（按 key 排列）。
@@ -907,6 +922,12 @@ impl LsmStorage {
         new_state.memtable = new_memtable;
         *guard = Arc::new(new_state);
         Ok(())
+    }
+
+    /// 供测试模拟 MANIFEST 已进入拒绝追加的状态，用来验证后台遇到 Manifest 失败后会停止。
+    #[cfg(test)]
+    pub(crate) fn fail_manifest_appends(&self) {
+        self.state_lock.lock().unwrap().mark_append_failed();
     }
 }
 
@@ -2338,12 +2359,23 @@ mod tests {
     // 只有提交前 I/O 失败允许重做；清理失败要继续处理后续表，MANIFEST 失败要停。
     #[test]
     fn r02_flush_error_action() {
-        for (stage, action) in [
-            (FlushStage::Prepare, FlushAction::Retry),
-            (FlushStage::Manifest, FlushAction::Stop),
-            (FlushStage::Cleanup, FlushAction::Continue),
+        for (stage, action, committed_sst) in [
+            (FlushStage::Prepare, FlushAction::Retry, false),
+            (FlushStage::Manifest, FlushAction::Stop, false),
+            (
+                FlushStage::Cleanup { wrote_sst: true },
+                FlushAction::Continue,
+                true,
+            ),
+            (
+                FlushStage::Cleanup { wrote_sst: false },
+                FlushAction::Continue,
+                false,
+            ),
         ] {
-            assert_eq!(stage.failure(std::io::Error::other("I/O")).action(), action);
+            let failure = stage.failure(std::io::Error::other("I/O"));
+            assert_eq!(failure.action(), action);
+            assert_eq!(failure.committed_sst(), committed_sst);
         }
         assert_eq!(
             FlushStage::Prepare
@@ -2351,6 +2383,38 @@ mod tests {
                 .action(),
             FlushAction::Stop
         );
+    }
+
+    // flush_next 准确报告是否提交了新 SST：无表与空表为 false，非空表为 true，删旧 WAL 失败时照样保留标记。
+    #[test]
+    fn flush_next_reports_whether_an_sst_was_committed() {
+        let options = LsmStorageOptions {
+            memtable_size_limit: usize::MAX,
+            block_size: 64,
+            target_sst_size: 1024,
+            max_levels: 3,
+            compaction: CompactionOptions::NoCompaction,
+            enable_wal: true,
+        };
+        let storage = open_with_options(options);
+        assert!(!storage.flush_next().unwrap());
+
+        // 空表（有 WAL）：提交高水位但不写 SST。
+        freeze(&storage);
+        assert!(!storage.flush_next().unwrap());
+
+        // 非空表：写出 SST 并提交。
+        put_and_freeze(&storage, &[("a", "1")]);
+        assert!(storage.flush_next().unwrap());
+
+        // 提前删掉旧 WAL，触发 Cleanup 失败：状态已提交且标记为写出了新 SST。
+        put_and_freeze(&storage, &[("b", "2")]);
+        let wal_id = storage.snapshot().imm_memtables.last().unwrap().id();
+        std::fs::remove_file(wal_path(storage.dir(), wal_id)).unwrap();
+        let failure = storage.flush_next().unwrap_err();
+        assert_eq!(failure.stage, FlushStage::Cleanup { wrote_sst: true });
+        assert!(failure.committed_sst());
+        assert_eq!(storage.l0_sstable_count(), 2);
     }
 
     // ---------- 写路径：flush ----------

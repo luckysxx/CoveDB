@@ -18,12 +18,62 @@ use crate::compaction::leveled::{self, LeveledTask};
 use crate::compaction::simple_leveled::{self, SimpleLeveledTask};
 use crate::compaction::tiered::{self, TieredTask};
 use crate::compaction::{CompactionOptions, is_sorted_run, sorted_by_first_key};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::iterators::concat_iterator::SstConcatIterator;
 use crate::iterators::merge_iterator::MergeIterator;
 use crate::iterators::two_merge_iterator::TwoMergeIterator;
 use crate::manifest::Placement;
 use crate::table::{SsTable, SsTableIterator};
+
+/// compaction 失败的位置决定后台能否重做这一轮合并。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionStage {
+    Prepare,
+    Manifest,
+    Cleanup,
+}
+
+#[derive(Debug)]
+pub(crate) struct CompactionFailure {
+    pub(crate) stage: CompactionStage,
+    pub(crate) error: Error,
+}
+
+impl CompactionStage {
+    fn failure(self, error: impl Into<Error>) -> CompactionFailure {
+        CompactionFailure {
+            stage: self,
+            error: error.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionAction {
+    Retry,
+    Stop,
+    Continue,
+}
+
+impl CompactionFailure {
+    /// 后台怎样处理这次合并失败：
+    ///
+    /// - `Prepare`：状态与 manifest 未变，写了一半的新 SST 是孤儿，重试会写新文件。
+    ///   I/O 错误可能是暂时的，重试；其他错误（如输入 SST 损坏）重做结果相同，停止。
+    /// - `Manifest`：不知道记录是否落盘，尾部可能有半帧，再追加会破坏 manifest，停止。
+    /// - `Cleanup`：新状态已经提交，只是旧 SST 没删掉；重开时按 manifest 清理，
+    ///   本次任务视为已完成，继续检查是否还有下一轮合并。
+    ///
+    /// 不写兜底分支：以后新增阶段时编译器会要求在这里决定它的处理方式。
+    pub(crate) fn action(&self) -> CompactionAction {
+        match (self.stage, &self.error) {
+            (CompactionStage::Prepare, Error::Io(_)) => CompactionAction::Retry,
+            (CompactionStage::Prepare, _) => CompactionAction::Stop,
+            (CompactionStage::Manifest, _) => CompactionAction::Stop,
+            (CompactionStage::Cleanup, _) => CompactionAction::Continue,
+        }
+    }
+}
 
 impl LsmStorage {
     /// 按选项里的策略做一个合并任务，然后删除旧文件。返回这次有没有做：
@@ -35,6 +85,12 @@ impl LsmStorage {
     /// 没有任何地方引用，下次打开时删掉。删除旧文件失败时也返回错误，这时新状态已经生效、
     /// 记进了 manifest，旧文件留在目录里，同样在下次打开时删掉。
     pub fn compact_once(&self) -> Result<bool> {
+        self.compact_next().map_err(|failure| failure.error)
+    }
+
+    /// 供后台合并池调用的版本：与 [`Self::compact_once`] 相同，失败时附带失败阶段，
+    /// 让调用方决定重试、停止还是视作本次完成继续检查后续任务。
+    pub(crate) fn compact_next(&self) -> std::result::Result<bool, CompactionFailure> {
         // 同一时刻只做一次 compaction：L1 往下的层（tier）只由 compaction 拿掉或替换，
         // 两次交错会互相覆盖。任务要在拿到锁之后生成，看到的才是上一次合并换完之后的状态。
         let _compaction_lock = self.compaction_lock.lock().unwrap();
@@ -112,7 +168,7 @@ impl LsmStorage {
                 tiers: snapshot.levels.clone(),
                 bottom_tier_included: true,
             };
-            return self.run_tiered_task(&task);
+            return self.run_tiered_task(&task).map_err(|failure| failure.error);
         }
 
         // 记下这次要合并的文件。之后 flush 可能往 L0 加新文件，它们不在这次的输入里。
@@ -221,19 +277,27 @@ impl LsmStorage {
 impl LsmStorage {
     /// 做一个简单分层的任务：合并两层、同步目录、换状态、删除旧文件。
     /// 调用方必须持有 `compaction_lock`，任务是拿到锁之后生成的。
-    fn run_simple_leveled_task(&self, task: &SimpleLeveledTask) -> Result<()> {
+    fn run_simple_leveled_task(
+        &self,
+        task: &SimpleLeveledTask,
+    ) -> std::result::Result<(), CompactionFailure> {
         // 写新文件：慢，不占 `state_lock`，读、写、冻结、flush 都照常进行。
-        let new_ssts = self.compact_simple_leveled_task(task)?;
+        let new_ssts = self
+            .compact_simple_leveled_task(task)
+            .map_err(|e| CompactionStage::Prepare.failure(e))?;
         if !new_ssts.is_empty() {
-            self.sync_dir()?;
+            self.sync_dir()
+                .map_err(|e| CompactionStage::Prepare.failure(e))?;
         }
 
         // 换状态：一瞬间。
-        self.apply_simple_leveled_result(task, new_ssts)?;
+        self.apply_simple_leveled_result(task, new_ssts)
+            .map_err(|e| CompactionStage::Manifest.failure(e))?;
 
         // 新状态里已经没有这两层的旧文件了，删掉它们的文件名。
         let old_ssts = task.upper_ssts.iter().chain(task.lower_ssts.iter());
         self.remove_sst_files(old_ssts)
+            .map_err(|e| CompactionStage::Cleanup.failure(e))
     }
 
     /// 把任务里上层与下层的全部记录归并，写成新的 SST，返回它们（按 key 排好、互不重叠）。
@@ -341,19 +405,24 @@ impl LsmStorage {
 impl LsmStorage {
     /// 做一个 tiered 的任务：合并几个 tier、同步目录、换状态、删除旧文件。
     /// 调用方必须持有 `compaction_lock`，任务是拿到锁之后生成的。
-    fn run_tiered_task(&self, task: &TieredTask) -> Result<()> {
+    fn run_tiered_task(&self, task: &TieredTask) -> std::result::Result<(), CompactionFailure> {
         // 写新文件：慢，不占 `state_lock`，读、写、冻结、flush 都照常进行。
-        let new_ssts = self.compact_tiered_task(task)?;
+        let new_ssts = self
+            .compact_tiered_task(task)
+            .map_err(|e| CompactionStage::Prepare.failure(e))?;
         if !new_ssts.is_empty() {
-            self.sync_dir()?;
+            self.sync_dir()
+                .map_err(|e| CompactionStage::Prepare.failure(e))?;
         }
 
         // 换状态：一瞬间。
-        self.apply_tiered_result(task, new_ssts)?;
+        self.apply_tiered_result(task, new_ssts)
+            .map_err(|e| CompactionStage::Manifest.failure(e))?;
 
         // 新状态里已经没有这几个 tier 的旧文件了，删掉它们的文件名。
         let old_ssts = task.tiers.iter().flatten();
         self.remove_sst_files(old_ssts)
+            .map_err(|e| CompactionStage::Cleanup.failure(e))
     }
 
     /// 把任务里几个 tier 的全部记录归并，写成新的 SST，返回它们（按 key 排好、互不重叠）。
@@ -438,18 +507,25 @@ impl LsmStorage {
     /// - 否则与简单分层相同的四步：`compact_leveled_task` 写新文件 → 有新文件时
     ///   `sync_dir` → `apply_leveled_result` 换状态 → `remove_sst_files` 删除上层与下层
     ///   参加合并的旧文件。
-    fn run_leveled_task(&self, task: &LeveledTask) -> Result<()> {
+    fn run_leveled_task(&self, task: &LeveledTask) -> std::result::Result<(), CompactionFailure> {
         if task.is_trivial_move {
-            return self.apply_leveled_result(task, sorted_by_first_key(&task.upper_ssts));
+            return self
+                .apply_leveled_result(task, sorted_by_first_key(&task.upper_ssts))
+                .map_err(|e| CompactionStage::Manifest.failure(e));
         }
-        let new_ssts = self.compact_leveled_task(task)?;
+        let new_ssts = self
+            .compact_leveled_task(task)
+            .map_err(|e| CompactionStage::Prepare.failure(e))?;
         if !new_ssts.is_empty() {
-            self.sync_dir()?;
+            self.sync_dir()
+                .map_err(|e| CompactionStage::Prepare.failure(e))?;
         }
 
-        self.apply_leveled_result(task, new_ssts)?;
+        self.apply_leveled_result(task, new_ssts)
+            .map_err(|e| CompactionStage::Manifest.failure(e))?;
         let old_ssts = task.upper_ssts.iter().chain(task.lower_ssts.iter());
         self.remove_sst_files(old_ssts)
+            .map_err(|e| CompactionStage::Cleanup.failure(e))
     }
 
     /// 把任务里上层与下层的全部记录归并，写成新的 SST，返回它们（按 key 排好、互不重叠）。
@@ -2235,5 +2311,59 @@ mod tests {
         );
 
         reopen_and_compare(storage);
+    }
+
+    // 只有提交前 I/O 失败允许重试；MANIFEST 失败要停，删旧文件失败视为本次完成。
+    #[test]
+    fn r02_compaction_error_action() {
+        for (stage, action) in [
+            (CompactionStage::Prepare, CompactionAction::Retry),
+            (CompactionStage::Manifest, CompactionAction::Stop),
+            (CompactionStage::Cleanup, CompactionAction::Continue),
+        ] {
+            assert_eq!(stage.failure(std::io::Error::other("I/O")).action(), action);
+        }
+        assert_eq!(
+            CompactionStage::Prepare
+                .failure(Error::Corruption("损坏".into()))
+                .action(),
+            CompactionAction::Stop
+        );
+    }
+
+    // compact_next 准确报告 Prepare 与 Cleanup 两个失败阶段，Cleanup 失败时新状态已经提交。
+    #[test]
+    fn compact_next_reports_prepare_and_cleanup_stages() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("db");
+        let options = LsmStorageOptions {
+            memtable_size_limit: usize::MAX,
+            block_size: 64,
+            target_sst_size: 1024,
+            max_levels: 3,
+            compaction: CompactionOptions::SimpleLeveled(simple_options()),
+            enable_wal: false,
+        };
+        let storage = LsmStorage::open(&path, options, crate::test_util::test_resources()).unwrap();
+        flush_records(&storage, &[("a", "1")]);
+        flush_records(&storage, &[("b", "2")]);
+
+        // 拿走目录，写新 SST 失败：落在 Prepare，状态未变。
+        let away = root.path().join("away");
+        std::fs::rename(&path, &away).unwrap();
+        let prepare_err = storage.compact_next().unwrap_err();
+        assert_eq!(prepare_err.stage, CompactionStage::Prepare);
+        assert!(matches!(prepare_err.error, Error::Io(_)));
+        assert_eq!(storage.l0_sstable_count(), 2);
+        std::fs::rename(&away, &path).unwrap();
+
+        // 提前删掉一个输入 SST 的文件名：句柄仍可读、新文件与 manifest 提交成功，最后删旧文件落在 Cleanup。
+        let l0_id = storage.snapshot().l0_sstables[0].id();
+        std::fs::remove_file(storage.path_of_sst(l0_id)).unwrap();
+        let cleanup_err = storage.compact_next().unwrap_err();
+        assert_eq!(cleanup_err.stage, CompactionStage::Cleanup);
+        assert!(matches!(cleanup_err.error, Error::Io(_)));
+        assert_eq!(storage.l0_sstable_count(), 0);
+        assert_eq!(storage.level_sstable_counts(), vec![1, 0, 0]);
     }
 }

@@ -44,7 +44,7 @@ SST 与 memtable 共用一个编号计数器，所以 `.sst` 和 `.wal` 的编�
 
 | 模块 | 负责 | 不负责 |
 | --- | --- | --- |
-| [`db`](../engine/src/db.rs) | `Db` 句柄；flush 线程与 compaction 线程的启动、唤醒、停止；`close` | 数据怎样组织 |
+| [`db`](../engine/src/db.rs) | `Db` 句柄；向共享 flush 与 compaction 池登记、唤醒、停止本库任务；`close` | 数据怎样组织 |
 | [`lsm_storage`](../engine/src/lsm_storage.rs) | `LsmStorage` 与 `LsmStorageState`；写入、同步、冻结、flush、点查、扫描、打开与恢复；换状态的协议 | 起线程；决定合并什么 |
 | [`lsm_storage/compact`](../engine/src/lsm_storage/compact.rs) | 按任务读输入、写新 SST、换状态、删旧文件；全量合并 | 决定合并什么 |
 | [`compaction`](../engine/src/compaction.rs) 与 [`compaction/`](../engine/src/compaction) | 看一份 `LsmStorageState`，给出一个任务或者 `None` | 读写文件、拿锁、改状态 |
@@ -55,7 +55,7 @@ SST 与 memtable 共用一个编号计数器，所以 `.sst` 和 `.wal` 的编�
 | [`block`](../engine/src/block.rs) | 块内记录的格式、前缀压缩、块上的游标 | 块在文件里的位置 |
 | [`iterators`](../engine/src/iterators.rs) | `StorageIterator` 接口；`MergeIterator`、`TwoMergeIterator`、`SstConcatIterator` | 墓碑与上界 |
 | [`lsm_iterator`](../engine/src/lsm_iterator.rs) | 跳过墓碑，在扫描范围的上界停下 | 归并 |
-| [`resources`](../engine/src/resources.rs) | `SharedResources`：多个库共用的资源（现在是块缓存），打开每个库时传入；`SharedOptions` 是资源的总量 | 每个库自己的选项（在 `LsmStorageOptions`） |
+| [`resources`](../engine/src/resources.rs) | `SharedResources`：多个库共用的资源（块缓存、flush 池、compaction 池），打开每个库时传入；`SharedOptions` 是资源的总量 | 每个库自己的选项（在 `LsmStorageOptions`） |
 | [`error`](../engine/src/error.rs) | `Error` 枚举：`Io`、`Corruption`、`IncompatibleOptions`、`InvalidArgument` | |
 | [`stats`](../engine/src/stats.rs) | 原子计数器与快照，算三种放大 | |
 
@@ -78,7 +78,7 @@ pub struct LsmStorage {
     compaction_lock: Mutex<()>,          // 同一时刻只做一次合并
     path: PathBuf,
     next_sst_id: AtomicUsize,            // SST 与 memtable 共用的编号
-    resources: Arc<SharedResources>,     // 与别的库共用：块缓存
+    resources: Arc<SharedResources>,     // 与别的库共用：块缓存、flush 池、compaction 池
     stats: Arc<Stats>,
     options: LsmStorageOptions,
 }
@@ -114,7 +114,7 @@ pub struct LsmStorageState {
 
 ### `Db`：对外的句柄
 
-`Db` 持有 `Arc<LsmStorage>`、当前 region 的共享池登记，以及独立 compaction 线程的把手与停止信号发送端。它的读写方法直接转给 `LsmStorage`；只多做一件事：写入冻结了一张表时，提交本 region 的 flush 登记。
+`Db` 持有 `Arc<LsmStorage>`，以及当前 region 在共享 flush 池与共享 compaction 池（开启自动合并时）的登记。它的读写方法直接转给 `LsmStorage`；写入冻结一张表时提交 flush 登记，后台 flush 提交新 SST 时提交 compaction 登记。
 
 线程的生命周期和锁顺序见[线程与并发](concurrency.md)。
 

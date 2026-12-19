@@ -1,11 +1,9 @@
-//! Db 在恢复和冻结后向共享 flush 池提交本 region 的登记。关闭时只等待本 region。
-//! 开启自动合并的 Db 仍有独立的 compaction 线程。
+//! Db 在恢复和冻结后向共享 flush 池提交本 region 的登记；开启自动合并的库在恢复、
+//! flush 写出新 SST 与合并继续时向共享 compaction 池提交登记。关闭时只等待本 region。
 
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,9 +12,9 @@ use crate::compaction::CompactionOptions;
 use crate::error::Result;
 #[cfg(test)]
 use crate::lsm_storage::FlushStage;
-use crate::lsm_storage::{FlushAction, FlushFailure};
 use crate::lsm_storage::{
-    LsmStorage, LsmStorageOptions, ScanIterator, WriteBatchRecord, WriteOptions,
+    CompactionAction, CompactionFailure, FlushAction, FlushFailure, LsmStorage, LsmStorageOptions,
+    ScanIterator, WriteBatchRecord, WriteOptions,
 };
 use crate::resources::SharedResources;
 use crate::scheduler::{RegionTaskRegistration, Scheduler, TaskOutcome};
@@ -25,36 +23,21 @@ use crate::stats::StatsSnapshot;
 /// 后台 flush 首次失败后的重试间隔。
 const FLUSH_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
-/// compaction 线程两次检查之间等待的时间。没有人叫醒它，它就每隔这么久看一次
-/// 要不要合并。
-const COMPACTION_INTERVAL: Duration = Duration::from_millis(50);
-
-/// 发给后台线程（flush 或 compaction）的信号。
-enum Signal {
-    /// 有活要干，立刻检查一次，不必等到下一次自己醒来。
-    /// 测试用它主动唤醒 compaction 线程。
-    #[cfg(test)]
-    Wake,
-    /// 关闭或释放 `Db` 时发出。线程收到后不再开始新的工作，函数返回，线程结束。
-    Stop,
-}
+/// 后台 compaction 首次失败后的重试间隔。
+const COMPACTION_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 pub struct Db {
     /// 引擎本身。
     storage: Arc<LsmStorage>,
     flush: RegionFlush,
-    /// 给 compaction 线程发信号的发送端。没有启动 compaction 线程时，接收端已经丢掉，
-    /// 往这里发送会失败，不会有任何效果。
-    compaction_sender: Sender<Signal>,
-    /// compaction 线程的把手，用法与一般线程把手相同。选项里没有 compaction 的参数时
-    /// 不启动这个线程，一开始就是 `None`。
-    compaction_thread: Mutex<Option<JoinHandle<()>>>,
+    /// 自动合并的共享池句柄；策略是 `NoCompaction` 时为 `None`，不触发共享合并池创建。
+    compaction: Option<Arc<RegionCompaction>>,
 }
 
 impl Db {
-    /// 在 `path` 这个目录里打开数据库，并启动后台线程。
+    /// 在 `path` 这个目录里打开数据库，并向共享后台池登记本库的任务。
     ///
-    /// `resources` 是与别的库共用的资源（块缓存与 flush 池），见 [`SharedResources`]。
+    /// `resources` 是与别的库共用的资源（块缓存、flush 池与 compaction 池），见 [`SharedResources`]。
     /// 单独使用一个库时，建一份只给它用的：
     ///
     /// ```no_run
@@ -81,51 +64,54 @@ impl Db {
             options,
             resources,
             FLUSH_RETRY_INTERVAL,
-            COMPACTION_INTERVAL,
+            COMPACTION_RETRY_INTERVAL,
         )
     }
 
-    /// 测试可以分别指定 flush 的首次重试延迟和 compaction 的轮询间隔。
+    /// 测试可以分别指定 flush 与 compaction 的首次重试延迟。
     fn open_with_intervals(
         path: &Path,
         options: LsmStorageOptions,
         resources: Arc<SharedResources>,
-        retry_interval: Duration,
-        compaction_interval: Duration,
+        flush_retry_interval: Duration,
+        compaction_retry_interval: Duration,
     ) -> Result<Self> {
-        // 选项要整个交给引擎，先看清要不要起 compaction 线程。
-        let start_compaction_thread =
-            !matches!(options.compaction, CompactionOptions::NoCompaction);
+        // 选项要整个交给引擎，先看清要不要登记自动合并。
+        let start_compaction = !matches!(options.compaction, CompactionOptions::NoCompaction);
         let storage = Arc::new(LsmStorage::open(path, options, resources)?);
 
-        let flush = RegionFlush::new(&storage, retry_interval, |error| {
-            eprintln!("后台 flush 失败：{error}")
-        })?;
-        let (compaction_sender, compaction_receiver) = mpsc::channel();
-        let compaction_thread = if start_compaction_thread {
-            let storage_for_compaction = Arc::clone(&storage);
-            let handle = thread::Builder::new()
-                .name("lsm-compaction".to_string())
-                .spawn(move || {
-                    compaction_loop(
-                        storage_for_compaction,
-                        compaction_receiver,
-                        compaction_interval,
-                    )
-                })?;
-            Some(handle)
+        let compaction = if start_compaction {
+            Some(Arc::new(RegionCompaction::new(
+                &storage,
+                compaction_retry_interval,
+                |error| eprintln!("后台 compaction 失败：{error}"),
+            )?))
         } else {
-            // 不自动合并：接收端在这里被丢掉，没有线程。
             None
         };
+        let on_flushed = {
+            let compaction = compaction.clone();
+            move || {
+                if let Some(compaction) = &compaction {
+                    compaction.notify();
+                }
+            }
+        };
+        let flush = RegionFlush::new(&storage, flush_retry_interval, on_flushed, |error| {
+            eprintln!("后台 flush 失败：{error}")
+        })?;
 
         let db = Self {
             storage,
             flush,
-            compaction_sender,
-            compaction_thread: Mutex::new(compaction_thread),
+            compaction,
         };
         notify_recovered_flush(&db.storage, || db.notify_flush());
+        if let Some(compaction) = &db.compaction {
+            notify_recovered_compaction(&db.storage, || {
+                compaction.notify();
+            });
+        }
         Ok(db)
     }
 
@@ -256,12 +242,11 @@ impl Db {
     /// 等它把手上这个任务做完。写文件失败时返回错误，没写成的数据仍然留在内存里、
     /// 照常读得到；可以再调用一次重试。调用成功之后不应再写入。
     pub fn close(&self) -> Result<()> {
-        // 先停 compaction：下面的 flush 会产生新的 L0 文件，不再为它们开始新的合并。
-        stop_thread(
-            &self.compaction_thread,
-            &self.compaction_sender,
-            "compaction",
-        );
+        // 先停 compaction：下面的 flush 会产生新的 L0 文件，不再为它们开始新的合并；
+        // 正在收尾的后台 flush 即使再调用 compaction.notify() 也会被停止标记挡住。
+        if let Some(compaction) = &self.compaction {
+            compaction.stop_and_wait();
+        }
         // 再停 flush：从这里往后，做 flush 的只有当前这个线程。
         self.flush.stop_and_wait();
         // 可写的那张表里也有数据，冻结之后才能 flush。
@@ -279,36 +264,15 @@ impl Db {
 }
 
 impl Drop for Db {
-    /// `Db` 被释放时停下后台线程，不让它们留在进程里继续跑。
+    /// `Db` 被释放时停下本库的后台任务，不让它们继续操作这个 region。
     ///
     /// 这里不做 flush：flush 会失败，而 `drop` 没有办法把错误交给调用方。
     /// 要保住数据，得在释放之前调用 `close`。
     fn drop(&mut self) {
-        stop_thread(
-            &self.compaction_thread,
-            &self.compaction_sender,
-            "compaction",
-        );
+        if let Some(compaction) = &self.compaction {
+            compaction.stop_and_wait();
+        }
         self.flush.stop_and_wait();
-    }
-}
-
-/// 让一个后台线程停下，并等它结束。线程已经停过了、或者从来没启动过，就什么都不做。
-///
-/// `thread` 是放线程把手的地方，`sender` 是给它发信号的发送端，`name` 写进出错信息里。
-fn stop_thread(thread: &Mutex<Option<JoinHandle<()>>>, sender: &Sender<Signal>, name: &str) {
-    // 把把手取走。这一句结束时锁就放开了：下面等线程结束可能要等很久，
-    // 不能拿着锁等。
-    let handle = thread.lock().unwrap().take();
-    let Some(handle) = handle else {
-        return;
-    };
-
-    // 发送失败说明线程已经自己结束了，照样往下等它。
-    let _ = sender.send(Signal::Stop);
-    // 线程正在写文件的话，会先把手上的写完再看信号，所以这里会等到它写完。
-    if handle.join().is_err() {
-        eprintln!("后台 {name} 线程是 panic 结束的");
     }
 }
 
@@ -319,15 +283,17 @@ struct RegionFlush {
 }
 
 impl RegionFlush {
-    /// 从引擎的共享资源取池，登记本引擎的 flush 回调。回调失败时将错误交给 on_error。
+    /// 从引擎的共享资源取池，登记本引擎的 flush 回调。每提交一张新 SST 时调用 `on_flushed`，
+    /// 回调失败时将错误交给 `on_error`。
     fn new(
         storage: &Arc<LsmStorage>,
         retry_interval: Duration,
+        on_flushed: impl Fn() + Send + Sync + 'static,
         on_error: impl Fn(crate::error::Error) + Send + Sync + 'static,
     ) -> Result<Self> {
         let resources = storage.resources();
         let pool = resources.flush_pool()?;
-        let flush = flush_callback(storage);
+        let flush = flush_callback(storage, on_flushed);
         let registration = RegionTaskRegistration::with_retry(retry_interval, move || {
             loop {
                 match flush() {
@@ -345,7 +311,7 @@ impl RegionFlush {
             }
         });
         Ok(RegionFlush {
-            pool: Arc::clone(&pool),
+            pool,
             registration: Arc::new(registration),
         })
     }
@@ -360,15 +326,26 @@ impl RegionFlush {
 }
 
 /// 为一个 region 建立可重复执行的回调。排队期间只保存弱引用，执行期间持有强引用。
+/// 每有一张冻结表写出新 SST 并提交状态（包括后续删旧 WAL 失败的情况），就调用一次 `on_flushed`。
 /// 引擎已释放时返回成功；仍在时把实际 flush 的结果交给调用方。
 fn flush_callback(
     storage: &Arc<LsmStorage>,
+    on_flushed: impl Fn() + Send + Sync + 'static,
 ) -> impl Fn() -> std::result::Result<(), FlushFailure> + Send + Sync + 'static {
     let weak = Arc::downgrade(storage);
     move || match weak.upgrade() {
         Some(storage) => {
             while storage.imm_memtable_count() > 0 {
-                storage.flush_next()?;
+                match storage.flush_next() {
+                    Ok(true) => on_flushed(),
+                    Ok(false) => {}
+                    Err(failure) => {
+                        if failure.committed_sst() {
+                            on_flushed();
+                        }
+                        return Err(failure);
+                    }
+                }
             }
             Ok(())
         }
@@ -383,60 +360,104 @@ fn notify_recovered_flush(storage: &LsmStorage, notify: impl FnOnce()) {
     }
 }
 
-/// compaction 线程执行的函数：等信号或超时，然后按策略反复合并，直到没有任务，如此反复。
-///
-/// 每一轮最多等 `interval` 这么久，等到的结果分成两组：
-/// `Wake` 或超时就开始合并；`Stop` 或发送端已经不存在就返回。
-///
-/// 醒来之后反复调用 `compact_once`，直到它返回 `false`（没有任务了）：一次合并之后
-/// 常常还有下一个任务，不必等到下一轮。用哪种策略由引擎的选项决定。每做完一个任务看一眼有没有 `Stop`，
-/// 有就立刻返回：一连串任务可能要做很久，关闭时不该等它们全部做完。
-///
-/// 合并失败时线程不结束：打印错误，这一轮不再继续，下一轮再试。失败的任务没有改变状态
-/// （或者状态已经换好、只是旧文件没删掉），数据没有丢。
-fn compaction_loop(storage: Arc<LsmStorage>, receiver: Receiver<Signal>, interval: Duration) {
-    loop {
-        match receiver.recv_timeout(interval) {
-            #[cfg(test)]
-            Ok(Signal::Wake) => {}
-            Err(RecvTimeoutError::Timeout) => {}
-            Ok(Signal::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-        }
+/// 一个 region 的 compaction 句柄。开启自动合并的库打开时登记一次，
+/// flush 唤醒、恢复唤醒、时间片重排与关闭使用同一份登记。
+struct RegionCompaction {
+    pool: Arc<Scheduler>,
+    registration: Arc<RegionTaskRegistration>,
+}
 
-        // 一个接一个地做，直到没有任务。
-        loop {
-            match storage.compact_once() {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => {
-                    eprintln!("后台 compaction 失败，下一轮重试：{error}");
-                    break;
+impl RegionCompaction {
+    /// 从引擎的共享资源取 compaction 池，登记本引擎的单步合并回调。
+    /// 每次回调最多做一个合并任务，完成后若仍有待合并任务则排回队尾（轮转）；
+    /// 回调失败时将错误交给 `on_error`，按失败位置决定重试、停止或视作本次完成。
+    fn new(
+        storage: &Arc<LsmStorage>,
+        retry_interval: Duration,
+        on_error: impl Fn(crate::error::Error) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let pool = storage.resources().compaction_pool()?;
+        let compact = compaction_callback(storage);
+        let weak = Arc::downgrade(storage);
+        let registration =
+            RegionTaskRegistration::with_retry(retry_interval, move || match compact() {
+                Ok(true) => outcome_after_compaction(&weak),
+                Ok(false) => TaskOutcome::Done,
+                Err(failure) => {
+                    let action = failure.action();
+                    on_error(failure.error);
+                    match action {
+                        CompactionAction::Retry => TaskOutcome::Retry,
+                        CompactionAction::Stop => TaskOutcome::Stop,
+                        CompactionAction::Continue => outcome_after_compaction(&weak),
+                    }
                 }
-            }
-            // 做完一个任务，看一眼有没有 Stop。没有信号时 `try_recv` 立刻返回 `Empty`，不等。
-            match receiver.try_recv() {
-                #[cfg(test)]
-                Ok(Signal::Wake) => {}
-                Err(TryRecvError::Empty) => {}
-                Ok(Signal::Stop) | Err(TryRecvError::Disconnected) => return,
-            }
-        }
+            });
+        Ok(Self {
+            pool,
+            registration: Arc::new(registration),
+        })
+    }
+
+    fn notify(&self) -> bool {
+        self.pool.submit(&self.registration)
+    }
+
+    fn stop_and_wait(&self) {
+        self.registration.stop_and_wait();
+    }
+}
+
+/// 一次合并提交成功后决定是否排回队尾：还有待做的合并任务时排回队尾，否则结束本轮。
+fn outcome_after_compaction(storage: &Weak<LsmStorage>) -> TaskOutcome {
+    if storage
+        .upgrade()
+        .is_some_and(|storage| storage.has_pending_compaction())
+    {
+        TaskOutcome::Reschedule
+    } else {
+        TaskOutcome::Done
+    }
+}
+
+/// 为一个 region 建立可重复执行的合并回调。排队期间只保存弱引用，执行期间持有强引用。
+/// 每次最多执行一个合并任务，避免长合并链占住共享 worker；引擎已释放时返回 `Ok(false)`。
+fn compaction_callback(
+    storage: &Arc<LsmStorage>,
+) -> impl Fn() -> std::result::Result<bool, CompactionFailure> + Send + Sync + 'static {
+    let weak = Arc::downgrade(storage);
+    move || match weak.upgrade() {
+        Some(storage) => storage.compact_next(),
+        None => Ok(false),
+    }
+}
+
+/// 所有可能失败的打开步骤完成后调用。恢复出的形状需要合并时，只需通知一次。
+fn notify_recovered_compaction(storage: &LsmStorage, notify: impl FnOnce()) {
+    if storage.has_pending_compaction() {
+        notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+
     use super::*;
     use crate::compaction::leveled::LeveledOptions;
     use crate::compaction::simple_leveled::SimpleLeveledOptions;
     use crate::compaction::tiered::TieredOptions;
     use crate::iterators::vec_iterator::{collect_all, expected};
     use crate::table::{FileObject, SsTable, SsTableIterator};
-    use crate::test_util::{run_with_deadline, run_with_slow_deadline, test_resources, wait_until};
+    use crate::test_util::{
+        DEADLINE, run_with_deadline, run_with_slow_deadline, test_resources, wait_until,
+    };
 
-    /// 长到测试期间不会到点：用它时，后台线程只可能是被信号叫醒的。
+    /// 长到测试期间不会到点：用它时，后台任务只可能是被事件通知或立即重排唤醒的，不靠重试超时。
     const NEVER: Duration = Duration::from_secs(3600);
-    /// 短到很快就会到点：用它时，不发信号后台线程也会自己醒来。
+    /// 短到很快就会到点：用它测失败后的自动退避重试。
     const SOON: Duration = Duration::from_millis(10);
 
     fn options_with_limit(memtable_size_limit: usize) -> LsmStorageOptions {
@@ -506,10 +527,9 @@ mod tests {
     #[test]
     fn flush_callback_writes_the_right_region_on_a_shared_worker() {
         use crate::scheduler::{RegionTaskRegistration, Scheduler};
-        use crate::test_util::DEADLINE;
 
         run_with_deadline("共享 worker 执行真实 flush", || {
-            let scheduler = Scheduler::new(1).unwrap();
+            let scheduler = Scheduler::new("test-flush", 1).unwrap();
             let (finished, results) = mpsc::channel();
             let resources = test_resources();
             let mut regions = Vec::new();
@@ -527,7 +547,7 @@ mod tests {
                 engine.freeze_memtable().unwrap();
                 engine.put(key.as_bytes(), b"2").unwrap();
                 engine.freeze_memtable().unwrap();
-                let flush = flush_callback(&engine);
+                let flush = flush_callback(&engine, || {});
                 let finished = finished.clone();
                 let task = Arc::new(RegionTaskRegistration::new(move || {
                     finished.send(flush()).unwrap()
@@ -562,8 +582,8 @@ mod tests {
             let b_dir = tempfile::tempdir().unwrap();
             let a = open(a_dir.path());
             let b = open(b_dir.path());
-            let first = RegionFlush::new(&a, NEVER, |err| panic!("{err}")).unwrap();
-            let second = RegionFlush::new(&b, NEVER, |err| panic!("{err}")).unwrap();
+            let first = RegionFlush::new(&a, NEVER, || {}, |err| panic!("{err}")).unwrap();
+            let second = RegionFlush::new(&b, NEVER, || {}, |err| panic!("{err}")).unwrap();
             assert!(Arc::ptr_eq(&first.pool, &resources.flush_pool().unwrap()));
             assert!(Arc::ptr_eq(&first.pool, &second.pool));
             assert!(!Arc::ptr_eq(&first.registration, &second.registration));
@@ -588,12 +608,17 @@ mod tests {
         );
         let observer = Arc::downgrade(&engine);
         let (sender, receiver) = mpsc::channel();
-        let handle =
-            RegionFlush::new(&engine, NEVER, move |error| sender.send(error).unwrap()).unwrap();
+        let handle = RegionFlush::new(
+            &engine,
+            NEVER,
+            || {},
+            move |error| sender.send(error).unwrap(),
+        )
+        .unwrap();
         engine.put(b"k", b"v").unwrap();
         std::fs::remove_dir_all(dir.path()).unwrap();
         assert!(handle.notify());
-        let error = receiver.recv_timeout(crate::test_util::DEADLINE).unwrap();
+        let error = receiver.recv_timeout(DEADLINE).unwrap();
         assert!(matches!(error, crate::error::Error::Io(_)));
         handle.stop_and_wait();
         drop(engine);
@@ -623,12 +648,12 @@ mod tests {
         let storage =
             Arc::new(LsmStorage::open(&path, options_with_limit(1), test_resources()).unwrap());
         let (tx, rx) = mpsc::channel();
-        let flush = RegionFlush::new(&storage, SOON, move |e| tx.send(e).unwrap()).unwrap();
+        let flush = RegionFlush::new(&storage, SOON, || {}, move |e| tx.send(e).unwrap()).unwrap();
         let away = dir.path().join("away");
         std::fs::rename(&path, &away).unwrap();
         storage.put(b"k", b"v").unwrap();
         flush.notify();
-        rx.recv_timeout(crate::test_util::DEADLINE).unwrap();
+        rx.recv_timeout(DEADLINE).unwrap();
         std::fs::rename(away, &path).unwrap();
         assert!(wait_until(|| storage.l0_sstable_count() == 1));
         flush.stop_and_wait();
@@ -642,7 +667,7 @@ mod tests {
             LsmStorage::open(dir.path(), options_with_limit(1), test_resources()).unwrap(),
         );
         let observer = Arc::downgrade(&engine);
-        let flush = flush_callback(&engine);
+        let flush = flush_callback(&engine, || {});
         drop(engine);
         assert!(observer.upgrade().is_none());
         flush().unwrap();
@@ -656,7 +681,7 @@ mod tests {
             LsmStorage::open(dir.path(), options_with_limit(1), test_resources()).unwrap(),
         );
         engine.put(b"a", b"1").unwrap();
-        let flush = flush_callback(&engine);
+        let flush = flush_callback(&engine, || {});
         std::fs::remove_dir_all(dir.path()).unwrap();
         assert!(matches!(
             flush(),
@@ -669,6 +694,44 @@ mod tests {
         std::fs::create_dir(dir.path()).unwrap();
         flush().unwrap();
         assert_eq!(records_in_sst_files(dir.path()), expected(&[("a", "1")]));
+    }
+
+    // flush 只在提交新 SST 时叫醒 compaction：空表不叫醒，删旧 WAL 失败时照样叫醒。
+    #[test]
+    fn flush_callback_notifies_compaction_only_when_sst_is_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            ..options_with_limit(usize::MAX)
+        };
+        let engine = Arc::new(LsmStorage::open(dir.path(), options, test_resources()).unwrap());
+        let notified = Arc::new(AtomicUsize::new(0));
+        let flush = flush_callback(&engine, {
+            let notified = Arc::clone(&notified);
+            move || {
+                notified.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        // 空表：不写出 SST，不通知。
+        engine.freeze_memtable().unwrap();
+        flush().unwrap();
+        assert_eq!(notified.load(Ordering::Relaxed), 0);
+
+        // 非空表：写出 SST，通知一次。
+        engine.put(b"a", b"1").unwrap();
+        engine.freeze_memtable().unwrap();
+        flush().unwrap();
+        assert_eq!(notified.load(Ordering::Relaxed), 1);
+
+        // 提前删掉旧 WAL，触发 Cleanup 失败：新 SST 已提交，依然通知一次。
+        engine.put(b"b", b"2").unwrap();
+        engine.freeze_memtable().unwrap();
+        let wal_id = engine.snapshot().imm_memtables.last().unwrap().id();
+        std::fs::remove_file(dir.path().join(format!("{wal_id:05}.wal"))).unwrap();
+        let failure = flush().unwrap_err();
+        assert_eq!(failure.stage, FlushStage::Cleanup { wrote_sst: true });
+        assert_eq!(notified.load(Ordering::Relaxed), 2);
     }
 
     // 恢复出多张表也只通知一次，空库不通知；首次通知让重开的 Db 无需新写入即可落盘。
@@ -703,189 +766,249 @@ mod tests {
         );
     }
 
-    // ---------- compaction 线程执行的函数 ----------
+    // ---------- 共享 compaction 池 ----------
 
-    /// 一个正在跑 `compaction_loop` 的线程，连同它用的引擎和通道。
-    struct RunningCompaction {
-        storage: Arc<LsmStorage>,
-        /// 放在 `Option` 里，测试可以把发送端取走丢掉。
-        sender: Option<Sender<Signal>>,
-        handle: JoinHandle<()>,
-        dir: tempfile::TempDir,
+    /// 在引擎里同步写入一条记录、冻结并 flush 成一个 L0 文件，不经过后台池。
+    fn flush_one_l0_file(storage: &LsmStorage, key: &str, value: &str) {
+        storage.put(key.as_bytes(), value.as_bytes()).unwrap();
+        storage.freeze_memtable().unwrap();
+        storage.flush_all_imm_memtables().unwrap();
     }
 
-    impl RunningCompaction {
-        /// 引擎不自动冻结、只有 3 层；合并参数是 `compaction_options()`；
-        /// 线程自己醒来的间隔是 `interval`。
-        fn start(interval: Duration) -> Self {
+    // 未执行的合并回调不会保活引擎；引擎释放后执行返回 Ok(false)。
+    #[test]
+    fn compaction_callback_can_outlive_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = options_with_limit(usize::MAX);
+        options.compaction = compaction_options();
+        let engine = Arc::new(LsmStorage::open(dir.path(), options, test_resources()).unwrap());
+        let observer = Arc::downgrade(&engine);
+        let compact = compaction_callback(&engine);
+        drop(engine);
+        assert!(observer.upgrade().is_none());
+        assert!(!compact().unwrap());
+    }
+
+    // 合并回调每次只做一个任务（时间片）：L0→L1→L2→L3 三步分三次执行，不一口气占住 worker。
+    #[test]
+    fn compaction_callback_runs_only_one_task_per_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = options_with_limit(usize::MAX);
+        options.compaction = compaction_options();
+        let engine = Arc::new(LsmStorage::open(dir.path(), options, test_resources()).unwrap());
+        flush_one_l0_file(&engine, "a", "1");
+        flush_one_l0_file(&engine, "b", "2");
+
+        let compact = compaction_callback(&engine);
+        assert!(compact().unwrap());
+        assert_eq!(engine.l0_sstable_count(), 0);
+        assert_eq!(engine.level_sstable_counts(), vec![1, 0, 0]);
+        assert!(engine.has_pending_compaction());
+
+        assert!(compact().unwrap());
+        assert_eq!(engine.level_sstable_counts(), vec![0, 1, 0]);
+
+        assert!(compact().unwrap());
+        assert_eq!(engine.level_sstable_counts(), vec![0, 0, 1]);
+        assert!(!engine.has_pending_compaction());
+
+        assert!(!compact().unwrap());
+    }
+
+    // 两个 region 复用同一个 compaction 池；停止 A 后 B 照常通过重排合并到底层，A 保持不变。
+    #[test]
+    fn region_compaction_stop_is_local_to_one_region() {
+        run_with_deadline("独立停止 region compaction", || {
+            let resources = test_resources();
+            let open = |dir: &Path| {
+                let mut options = options_with_limit(usize::MAX);
+                options.compaction = compaction_options();
+                Arc::new(LsmStorage::open(dir, options, Arc::clone(&resources)).unwrap())
+            };
+            let a_dir = tempfile::tempdir().unwrap();
+            let b_dir = tempfile::tempdir().unwrap();
+            let a = open(a_dir.path());
+            let b = open(b_dir.path());
+            let first = RegionCompaction::new(&a, NEVER, |err| panic!("{err}")).unwrap();
+            let second = RegionCompaction::new(&b, NEVER, |err| panic!("{err}")).unwrap();
+            assert!(Arc::ptr_eq(
+                &first.pool,
+                &resources.compaction_pool().unwrap()
+            ));
+            assert!(Arc::ptr_eq(&first.pool, &second.pool));
+            assert!(!Arc::ptr_eq(&first.registration, &second.registration));
+
+            first.stop_and_wait();
+            flush_one_l0_file(&a, "a1", "1");
+            flush_one_l0_file(&a, "a2", "2");
+            flush_one_l0_file(&b, "b1", "1");
+            flush_one_l0_file(&b, "b2", "2");
+
+            assert!(!first.notify());
+            assert!(second.notify());
+            assert!(wait_until(|| !b.has_pending_compaction()));
+            second.stop_and_wait();
+            assert_eq!(a.l0_sstable_count(), 2);
+            assert_eq!(b.l0_sstable_count(), 0);
+            assert_eq!(b.level_sstable_counts(), vec![0, 0, 1]);
+        });
+    }
+
+    // 两个开启自动合并的库共用一个 compaction 池（且与 flush 池独立）；A 关闭后 B 写入仍自动合并；
+    // 关闭自动合并的库不触发 compaction 池创建。
+    #[test]
+    fn r02_shared_compaction_pool_across_dbs() {
+        let no_compaction_resources = test_resources();
+        let no_compaction_dir = tempfile::tempdir().unwrap();
+        let plain = Db::open(
+            no_compaction_dir.path(),
+            options_with_limit(usize::MAX),
+            Arc::clone(&no_compaction_resources),
+        )
+        .unwrap();
+        assert!(plain.compaction.is_none());
+        assert!(!no_compaction_resources.has_compaction_pool());
+        plain.close().unwrap();
+
+        let resources = test_resources();
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let mut options = options_with_limit(1);
+        options.compaction = compaction_options();
+        let a = Db::open_with_intervals(
+            first_dir.path(),
+            options.clone(),
+            Arc::clone(&resources),
+            NEVER,
+            NEVER,
+        )
+        .unwrap();
+        let b =
+            Db::open_with_intervals(second_dir.path(), options, resources, NEVER, NEVER).unwrap();
+        let a_compaction = a.compaction.as_ref().unwrap();
+        let b_compaction = b.compaction.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&a_compaction.pool, &b_compaction.pool));
+        assert!(!Arc::ptr_eq(&a.flush.pool, &a_compaction.pool));
+
+        a.close().unwrap();
+        b.put(b"k1", b"v1").unwrap();
+        b.put(b"k2", b"v2").unwrap();
+        assert!(wait_until(|| {
+            b.imm_memtable_count() == 0 && b.l0_sstable_count() == 0 && !b.has_pending_compaction()
+        }));
+        assert_eq!(b.level_sstable_counts(), vec![0, 0, 1]);
+    }
+
+    // 恢复出需要合并的库只通知一次，不需要的不通知；重开 Db 后即使不写入也不靠轮询也能合并到底层。
+    #[test]
+    fn recovered_compaction_is_notified_once_and_runs_without_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine =
+                LsmStorage::open(dir.path(), options_with_limit(usize::MAX), test_resources())
+                    .unwrap();
+            notify_recovered_compaction(&engine, || panic!("不需要合并时不应通知"));
+            flush_one_l0_file(&engine, "a", "1");
+            flush_one_l0_file(&engine, "b", "2");
+        }
+        let mut options = options_with_limit(usize::MAX);
+        options.compaction = compaction_options();
+        {
+            let engine = LsmStorage::open(dir.path(), options.clone(), test_resources()).unwrap();
+            assert!(engine.has_pending_compaction());
+            let mut submitted = 0;
+            notify_recovered_compaction(&engine, || submitted += 1);
+            assert_eq!(submitted, 1);
+        }
+        let db =
+            Db::open_with_intervals(dir.path(), options, test_resources(), NEVER, NEVER).unwrap();
+        assert!(wait_until(|| !db.has_pending_compaction()));
+        assert_eq!(db.l0_sstable_count(), 0);
+        assert_eq!(db.level_sstable_counts(), vec![0, 0, 1]);
+    }
+
+    // Prepare 阶段 I/O 失败时自动退避重试：目录恢复后无需再次通知就能合并到底层。
+    #[test]
+    fn r02_compaction_retries_after_prepare_error() {
+        run_with_deadline("compaction Prepare 失败后退避重试", || {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let mut options = options_with_limit(usize::MAX);
+            options.compaction = compaction_options();
+            let storage = Arc::new(LsmStorage::open(&path, options, test_resources()).unwrap());
+            flush_one_l0_file(&storage, "a", "1");
+            flush_one_l0_file(&storage, "b", "2");
+
+            let (tx, rx) = mpsc::channel();
+            let compaction =
+                RegionCompaction::new(&storage, SOON, move |e| tx.send(e).unwrap()).unwrap();
+            let away = dir.path().join("away");
+            std::fs::rename(&path, &away).unwrap();
+
+            assert!(compaction.notify());
+            let error = rx.recv_timeout(DEADLINE).unwrap();
+            assert!(matches!(error, crate::error::Error::Io(_)));
+            assert_eq!(storage.l0_sstable_count(), 2);
+
+            std::fs::rename(away, &path).unwrap();
+            assert!(wait_until(|| !storage.has_pending_compaction()));
+            assert_eq!(storage.l0_sstable_count(), 0);
+            assert_eq!(storage.level_sstable_counts(), vec![0, 0, 1]);
+            compaction.stop_and_wait();
+        });
+    }
+
+    // Cleanup 删旧 SST 失败时，报告错误但不停止也不等待重试间隔，直接排回队尾完成后续合并。
+    #[test]
+    fn r02_compaction_continues_after_cleanup_error() {
+        run_with_deadline("compaction Cleanup 失败后继续后续任务", || {
             let dir = tempfile::tempdir().unwrap();
             let mut options = options_with_limit(usize::MAX);
             options.compaction = compaction_options();
             let storage =
                 Arc::new(LsmStorage::open(dir.path(), options, test_resources()).unwrap());
-            let (sender, receiver) = mpsc::channel();
-            let storage_for_thread = Arc::clone(&storage);
-            let handle =
-                thread::spawn(move || compaction_loop(storage_for_thread, receiver, interval));
-            Self {
-                storage,
-                sender: Some(sender),
-                handle,
-                dir,
-            }
-        }
+            flush_one_l0_file(&storage, "a", "1");
+            flush_one_l0_file(&storage, "b", "2");
+            let l0_id = storage.snapshot().l0_sstables[0].id();
+            std::fs::remove_file(dir.path().join(format!("{l0_id:05}.sst"))).unwrap();
 
-        fn send(&self, signal: Signal) {
-            self.sender.as_ref().unwrap().send(signal).unwrap();
-        }
-
-        /// 写入一条记录，冻结并 flush 成一个 L0 文件。在测试自己的线程里做，不经过后台线程。
-        fn flush_one_file(&self, key: &str, value: &str) {
-            self.storage.put(key.as_bytes(), value.as_bytes()).unwrap();
-            self.storage.freeze_memtable().unwrap();
-            self.storage.flush_all_imm_memtables().unwrap();
-        }
-
-        /// 现在的形状是否满足合并策略：没有要做的任务。
-        fn settled(&self) -> bool {
-            !self.storage.has_pending_compaction()
-        }
-    }
-
-    impl Drop for RunningCompaction {
-        /// 测试结束时让线程停下。只发信号，停止时限由专门用例检查。
-        fn drop(&mut self) {
-            if let Some(sender) = &self.sender {
-                let _ = sender.send(Signal::Stop);
-            }
-        }
-    }
-
-    // 一次 Wake 就合并到没有任务为止：L0 的 2 个文件要连着做三个任务
-    // （L0→L1、L1→L2、L2→L3）才停。间隔极长，所以只可能是这一次 Wake 做完的。
-    #[test]
-    fn compaction_loop_runs_tasks_until_none_is_left_on_one_wake() {
-        let running = RunningCompaction::start(NEVER);
-        running.flush_one_file("a", "1");
-        running.flush_one_file("b", "2");
-        assert!(!running.settled());
-
-        running.send(Signal::Wake);
-
-        assert!(
-            wait_until(|| running.settled()),
-            "一次 Wake 之后没有合并到停下：{:?}",
-            running.storage.level_sstable_counts()
-        );
-        assert_eq!(running.storage.l0_sstable_count(), 0);
-        assert_eq!(running.storage.level_sstable_counts(), vec![0, 0, 1]);
-    }
-
-    // 没有人发信号：到了间隔线程自己醒来，照样合并。
-    #[test]
-    fn compaction_loop_compacts_on_timeout_without_any_signal() {
-        let running = RunningCompaction::start(SOON);
-
-        running.flush_one_file("a", "1");
-        running.flush_one_file("b", "2");
-
-        assert!(wait_until(|| running.settled()), "等到超时之后没有合并");
-        assert_eq!(running.storage.l0_sstable_count(), 0);
-    }
-
-    // 超时不是结束：线程醒来发现没有任务，接着等下一轮；之后有了任务照样合并。
-    #[test]
-    fn compaction_loop_keeps_running_while_idle() {
-        let running = RunningCompaction::start(SOON);
-
-        // 让它空转若干轮。
-        thread::sleep(SOON * 10);
-        assert!(!running.handle.is_finished(), "线程在没有任务时结束了");
-        running.flush_one_file("a", "1");
-        running.flush_one_file("b", "2");
-
-        assert!(wait_until(|| running.settled()));
-    }
-
-    // 收到 Stop：函数返回，线程结束。
-    #[test]
-    fn compaction_loop_exits_on_stop() {
-        let running = RunningCompaction::start(NEVER);
-
-        running.send(Signal::Stop);
-
-        assert!(
-            wait_until(|| running.handle.is_finished()),
-            "收到 Stop 之后线程没有结束"
-        );
-    }
-
-    // 发送端没了：函数返回，线程结束。
-    #[test]
-    fn compaction_loop_exits_when_sender_is_gone() {
-        let mut running = RunningCompaction::start(NEVER);
-
-        drop(running.sender.take());
-
-        assert!(
-            wait_until(|| running.handle.is_finished()),
-            "发送端没了之后线程没有结束"
-        );
-    }
-
-    // 一连串任务做到一半收到 Stop：做完手上的这个就返回，不把剩下的做完。
-    // Wake 和 Stop 紧挨着发出：线程做完第一个任务（要写文件、同步，至少几百微秒）时，
-    // Stop 早已在通道里等着。
-    #[test]
-    fn compaction_loop_checks_for_stop_between_tasks() {
-        let running = RunningCompaction::start(NEVER);
-        running.flush_one_file("a", "1");
-        running.flush_one_file("b", "2");
-
-        running.send(Signal::Wake);
-        running.send(Signal::Stop);
-
-        assert!(
-            wait_until(|| running.handle.is_finished()),
-            "收到 Stop 之后线程没有结束"
-        );
-        // 要连做三个任务才能停下；在任务之间看到了 Stop，就没有做完。
-        assert!(
-            !running.settled(),
-            "收到 Stop 之后还把剩下的任务做完了：{:?}",
-            running.storage.level_sstable_counts()
-        );
-    }
-
-    // 合并失败（目录被删掉了，写不了新文件）：线程不结束，状态不变；目录恢复之后再叫醒它，
-    // 合并成功。间隔极长，线程只在收到 Wake 时干活：删目录时不会撞上它正在写文件。
-    #[test]
-    fn compaction_loop_survives_errors_and_retries() {
-        let running = RunningCompaction::start(NEVER);
-        running.flush_one_file("a", "1");
-        running.flush_one_file("b", "2");
-        std::fs::remove_dir_all(running.dir.path()).unwrap();
-
-        running.send(Signal::Wake);
-        // 让它失败一次。
-        thread::sleep(SOON * 10);
-        assert!(!running.handle.is_finished(), "合并失败之后线程结束了");
-        assert_eq!(running.storage.l0_sstable_count(), 2);
-
-        std::fs::create_dir(running.dir.path()).unwrap();
-
-        // 写新文件、换状态都会成功；删除旧文件会失败（它们随目录一起没了），这一轮停下。
-        // 所以一直叫醒它，每次接着做后面的任务，直到停下。
-        let settled = wait_until(|| {
-            running.send(Signal::Wake);
-            running.settled()
+            let (tx, rx) = mpsc::channel();
+            let compaction =
+                RegionCompaction::new(&storage, NEVER, move |e| tx.send(e).unwrap()).unwrap();
+            assert!(compaction.notify());
+            let error = rx.recv_timeout(DEADLINE).unwrap();
+            assert!(matches!(error, crate::error::Error::Io(_)));
+            // 重试间隔是 NEVER，说明后面的 L1→L2、L2→L3 是经 Reschedule 立刻排回队尾做完的。
+            assert!(wait_until(|| !storage.has_pending_compaction()));
+            assert_eq!(storage.l0_sstable_count(), 0);
+            assert_eq!(storage.level_sstable_counts(), vec![0, 0, 1]);
+            compaction.stop_and_wait();
         });
-        assert!(
-            settled,
-            "目录恢复之后没有重试成功：{:?}",
-            running.storage.level_sstable_counts()
-        );
-        assert_eq!(running.storage.l0_sstable_count(), 0);
+    }
+
+    // Manifest 阶段失败时永久停止本 region 的 compaction，不再重试，也不会接受新通知。
+    #[test]
+    fn r02_compaction_stops_after_manifest_error() {
+        run_with_deadline("compaction Manifest 失败后停止", || {
+            let dir = tempfile::tempdir().unwrap();
+            let mut options = options_with_limit(usize::MAX);
+            options.compaction = compaction_options();
+            let storage =
+                Arc::new(LsmStorage::open(dir.path(), options, test_resources()).unwrap());
+            flush_one_l0_file(&storage, "a", "1");
+            flush_one_l0_file(&storage, "b", "2");
+            storage.fail_manifest_appends();
+
+            let (tx, rx) = mpsc::channel();
+            let compaction =
+                RegionCompaction::new(&storage, SOON, move |e| tx.send(e).unwrap()).unwrap();
+            assert!(compaction.notify());
+            let error = rx.recv_timeout(DEADLINE).unwrap();
+            assert!(matches!(error, crate::error::Error::Io(_)));
+            assert!(wait_until(|| !compaction.notify()));
+            assert_eq!(storage.l0_sstable_count(), 2);
+            compaction.stop_and_wait();
+        });
     }
 
     // ---------- Db ----------
@@ -1149,11 +1272,11 @@ mod tests {
         });
     }
 
-    // 选项里给了合并参数：不用任何人手动触发，后台把文件一层一层合并下去，形状满足策略；
-    // 数据一条不少。
+    // 选项里给了合并参数：完全靠 flush 唤醒与时间片重排（不靠轮询），后台把文件一层一层
+    // 合并下去直到满足策略；数据一条不少。
     #[test]
     fn db_compacts_in_the_background() {
-        let db = TestDb::open_with_compaction(64, SOON);
+        let db = TestDb::open_with_compaction(64, NEVER);
 
         for i in 0..300 {
             db.put(format!("key-{i:03}").as_bytes(), b"value").unwrap();
@@ -1173,10 +1296,10 @@ mod tests {
         assert_eq!(db.scan_all().len(), 300);
     }
 
-    // tiered：后台自动合并，L0 一直是空的，停下时 tier 数不到 num_tiers；数据一条不少。
+    // tiered：靠 flush 唤醒与重排自动合并，L0 一直是空的，停下时 tier 数不到 num_tiers；数据一条不少。
     #[test]
     fn db_compacts_in_the_background_with_tiered() {
-        let db = TestDb::open_with_strategy(64, SOON, tiered_options());
+        let db = TestDb::open_with_strategy(64, NEVER, tiered_options());
 
         for i in 0..300 {
             db.put(format!("key-{i:03}").as_bytes(), b"value").unwrap();
@@ -1277,17 +1400,16 @@ mod tests {
             let names_in_state: Vec<String> = ids.iter().map(|id| format!("{id:05}.sst")).collect();
             assert_eq!(sst_file_names(db.dir()), names_in_state);
 
-            // 重新打开。两个后台线程只在收到信号时醒来，比较之前不会改动状态。
+            // 重新打开引擎本身（不起后台任务）核对 manifest 重放出的状态与数据是否与关闭时一致。
             let ids_before = state_ids(&db.storage);
             let data_before = db.scan_all();
             assert!(db.drop_db());
             let mut options = options_with_limit(256);
             options.compaction = compaction;
-            let reopened =
-                Db::open_with_intervals(db.dir(), options, test_resources(), NEVER, NEVER).unwrap();
-            db.db = Some(Arc::new(reopened));
-            assert_eq!(state_ids(&db.storage), ids_before);
-            assert_eq!(db.scan_all(), data_before);
+            let reopened = LsmStorage::open(db.dir(), options, test_resources()).unwrap();
+            assert_eq!(state_ids(&reopened), ids_before);
+            let mut iter = reopened.scan(Bound::Unbounded, Bound::Unbounded).unwrap();
+            assert_eq!(collect_all(&mut iter), data_before);
         });
     }
 
@@ -1400,7 +1522,7 @@ mod tests {
         assert_eq!(records_in_sst_files(db.dir()), expected(&[("a", "1")]));
     }
 
-    // 关闭等待 compaction 线程退出和本 region 的 flush 回调结束。
+    // 关闭停止本 region 的 compaction 与 flush 登记，等待在途回调结束后释放引擎引用。
     #[test]
     fn close_stops_the_compaction_thread_too() {
         let db = TestDb::open_with_compaction(usize::MAX, SOON);
@@ -1408,21 +1530,24 @@ mod tests {
         db.close().unwrap();
 
         assert!(!db.flush.notify());
+        assert!(!db.compaction.as_ref().unwrap().notify());
         assert_eq!(
             Arc::strong_count(&db.storage),
             1,
-            "close 返回之后还有后台线程在"
+            "close 返回之后还有后台回调持有引擎"
         );
     }
 
-    // 释放 Db 时同样停止 compaction 线程和本 region 的 flush 回调。
+    // 释放 Db 时同样停止本 region 的 compaction 与 flush 登记。
     #[test]
     fn dropping_the_db_stops_the_compaction_thread_too() {
         let mut db = TestDb::open_with_compaction(usize::MAX, NEVER);
         let storage = Arc::clone(&db.storage);
+        let compaction = Arc::clone(db.compaction.as_ref().unwrap());
 
         assert!(db.drop_db(), "释放 Db 没有按时结束");
 
+        assert!(!compaction.notify());
         assert_eq!(Arc::strong_count(&storage), 1);
     }
 

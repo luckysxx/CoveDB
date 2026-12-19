@@ -195,6 +195,12 @@ impl Manifest {
             }
         }
     }
+
+    /// 供测试模拟 MANIFEST 句柄已进入“上次追加失败、拒绝后续追加”的状态。
+    #[cfg(test)]
+    pub(crate) fn mark_append_failed(&mut self) {
+        self.append_failed = true;
+    }
 }
 
 /// 同步 `path` 所在的目录。

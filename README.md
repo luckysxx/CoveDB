@@ -131,11 +131,11 @@ cargo run --release -p lsm-bench -- --target engine --compaction leveled --wal o
 
 - **覆盖写时可能读到更旧的值**：crossbeam 的 `SkipMap::insert` 替换已有的 key 时，先删旧节点、再插新节点，中间有一段时间这个 key 不在表里。这时读者会往冻结的表和 SST 里找，读到更旧的值。实测可以复现。根本的解法是 MVCC：key 带上时间戳，跳表只插入、不替换。
 - **写批次只做到崩溃原子**：并发的读者可能看到半批。可见原子要等写入带上序号。
-- **出错之后不停写**：后台 flush 失败时退避重试，提交 MANIFEST 失败后停止这个库的 flush，合并失败时只打印错误，但都仍然接受写入；`close` 之后也仍然接受写入（不会落盘）。WAL 写到一半失败（例如磁盘满）会留下半条记录；MANIFEST 写入或同步失败后，该句柄会拒绝后续追加。正确的做法是像 RocksDB 的 background error 那样，出错后停止写入。
+- **出错之后不停写**：后台 flush 与 compaction 失败时按阶段退避重试、停止或继续，提交 MANIFEST 失败后停止这个库的对应后台任务，但都仍然接受写入；`close` 之后也仍然接受写入（不会落盘）。WAL 写到一半失败（例如磁盘满）会留下半条记录；MANIFEST 写入或同步失败后，该句柄会拒绝后续追加。正确的做法是像 RocksDB 的 background error 那样，出错后停止写入。
 
 **多 region**
 
-- 块缓存（R02 第 1b 步）与 flush 线程（第 2b 步，固定大小的共享池，失败按位置退避重试或停止）已由全部 region 共用；自动合并线程及 memtable 额度仍按 region 分配。
+- 块缓存（R02 第 1b 步）、flush 池（第 2b 步）与 compaction 池（第 3 步，固定大小的共享池，事件唤醒、单步轮转、失败按位置退避重试或停止）已由全部 region 共用；memtable 总额度仍按 region 分配。
 - 还不能分裂：region 只在建库时按切分点切出（手动、只改元数据的分裂放在多节点阶段，依赖对象存储上的文件 GC；不做合并）。
 - 跨 region 的写批次拆开写，组与组之间不原子；跨 region 的扫描不是一致快照。两者都要等事务层。
 - 路由层与 `Store` 在同一个进程里，重试是固定次数、不退避；`lsm-cli` 还只用单个引擎。
@@ -151,7 +151,7 @@ cargo run --release -p lsm-bench -- --target engine --compaction leveled --wal o
 - 一个 SST 最多 4 GiB：一张 memtable 写成一个文件，memtable 上限设得接近 4 GiB 时，这张表的 flush 一直失败、留在内存里。
 - 开 WAL 后，不同步写入在 memtable 的写锁里排成一列（追加 WAL、插入跳表），多线程反而比单线程慢。
 - manifest 的追加和 fsync 在状态大锁里做，写入的最大延迟有几毫秒。
-- 合并单线程执行，后台线程每 50 毫秒轮询一次，flush 之后不会被叫醒。leveled 挑文件只看编号，不看与下层重叠的大小。
+- 单个 region 同一时刻最多做一个合并任务，跨 region 合并按队尾轮转（暂未按 L0 积压排优先级）。leveled 挑文件只看编号，不看与下层重叠的大小。
 - Bloom filter 全部常驻内存；合并读输入时经过块缓存，会挤掉有用的块。
 - manifest 没有 checkpoint，只增不减，打开时从头重放。
 

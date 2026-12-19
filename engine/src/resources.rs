@@ -5,8 +5,8 @@
 //! 一方建一份，打开每个库时传进去，总量就由这一份决定。
 //!
 //! 块缓存按容量共享：所有库的块放进同一个缓存，一个总容量，一起淘汰，热的库自然多占。
-//! 缓存的键是 `(文件的唯一 ID, 块的起点)`，不同库的文件不会撞。flush 池按需创建并共享。以后 compaction
-//! 的线程池、memtable 的总额度也放在这里。
+//! 缓存的键是 `(文件的唯一 ID, 块的起点)`，不同库的文件不会撞。flush 池与 compaction 池
+//! 分别按需创建并共享。以后 memtable 的总额度也放在这里。
 //!
 //! 单独使用一个库时，也是先建一份共享资源再打开，只是用它的只有一个库：引擎里只有一条
 //! 打开的路径。
@@ -29,6 +29,9 @@ pub struct SharedOptions {
     pub block_cache_size: usize,
     /// 共享 flush 池的 worker 数，所有 region 合计，默认一个。
     pub flush_workers: NonZeroUsize,
+    /// 共享 compaction 池的 worker 数，所有 region 合计，默认一个。
+    /// 池子大小即全引擎的合并并发上限。
+    pub compaction_workers: NonZeroUsize,
 }
 
 impl Default for SharedOptions {
@@ -36,6 +39,7 @@ impl Default for SharedOptions {
         Self {
             block_cache_size: 0,
             flush_workers: NonZeroUsize::MIN,
+            compaction_workers: NonZeroUsize::MIN,
         }
     }
 }
@@ -50,6 +54,8 @@ pub struct SharedResources {
     block_cache: Option<Arc<BlockCache>>,
     flush_pool: Mutex<Option<Arc<Scheduler>>>,
     flush_workers: NonZeroUsize,
+    compaction_pool: Mutex<Option<Arc<Scheduler>>>,
+    compaction_workers: NonZeroUsize,
 }
 
 impl SharedResources {
@@ -60,20 +66,24 @@ impl SharedResources {
             block_cache: (cache_size > 0).then(|| Arc::new(new_block_cache(cache_size as u64))),
             flush_pool: Mutex::default(),
             flush_workers: options.flush_workers,
+            compaction_pool: Mutex::default(),
+            compaction_workers: options.compaction_workers,
         }
     }
 
     /// 同一份资源只在第一次请求时启动 flush 池；启动失败后允许下次再试。
     pub(crate) fn flush_pool(&self) -> std::io::Result<Arc<Scheduler>> {
-        let mut lock = self.flush_pool.lock().unwrap();
-        match &*lock {
-            Some(pool) => Ok(Arc::clone(pool)),
-            None => {
-                let pool = Scheduler::new(self.flush_workers.get())?;
-                *lock = Some(Arc::new(pool));
-                Ok(Arc::clone(lock.as_ref().unwrap()))
-            }
-        }
+        get_or_init_pool(&self.flush_pool, "lsm-flush", self.flush_workers)
+    }
+
+    /// 同一份资源只在第一次请求时启动 compaction 池；启动失败后允许下次再试。
+    /// 策略是 `NoCompaction` 的库不调用它，不会平白启动合并线程。
+    pub(crate) fn compaction_pool(&self) -> std::io::Result<Arc<Scheduler>> {
+        get_or_init_pool(
+            &self.compaction_pool,
+            "lsm-compaction",
+            self.compaction_workers,
+        )
     }
 
     /// 块缓存；没有缓存时是 `None`。克隆出的指针指向同一个缓存。
@@ -90,6 +100,28 @@ impl SharedResources {
         };
         block_cache.run_pending_tasks();
         (block_cache.entry_count(), block_cache.weighted_size())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_compaction_pool(&self) -> bool {
+        self.compaction_pool.lock().unwrap().is_some()
+    }
+}
+
+/// 懒初始化一个共享调度池：首次请求时创建并缓存，失败时不写入，下次调用仍可重试。
+fn get_or_init_pool(
+    slot: &Mutex<Option<Arc<Scheduler>>>,
+    name_prefix: &str,
+    workers: NonZeroUsize,
+) -> std::io::Result<Arc<Scheduler>> {
+    let mut lock = slot.lock().unwrap();
+    match &*lock {
+        Some(pool) => Ok(Arc::clone(pool)),
+        None => {
+            let pool = Arc::new(Scheduler::new(name_prefix, workers.get())?);
+            *lock = Some(Arc::clone(&pool));
+            Ok(pool)
+        }
     }
 }
 
@@ -112,6 +144,26 @@ mod tests {
             let second = open();
             assert!(Arc::ptr_eq(&first.join().unwrap(), &second));
             assert!(Arc::ptr_eq(&second, &resources.flush_pool().unwrap()));
+        });
+    }
+
+    // 并发打开的 region 取得同一个 compaction 池，且与 flush 池互相独立；未请求时不启动。
+    #[test]
+    fn concurrent_regions_share_one_compaction_pool() {
+        let resources = SharedResources::new(SharedOptions::default());
+        assert!(resources.compaction_pool.lock().unwrap().is_none());
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let open = || {
+                start.wait();
+                resources.compaction_pool().unwrap()
+            };
+            let first = scope.spawn(open);
+            let second = open();
+            let first = first.join().unwrap();
+            assert!(Arc::ptr_eq(&first, &second));
+            assert!(Arc::ptr_eq(&second, &resources.compaction_pool().unwrap()));
+            assert!(!Arc::ptr_eq(&second, &resources.flush_pool().unwrap()));
         });
     }
 

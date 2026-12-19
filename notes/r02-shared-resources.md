@@ -1,6 +1,6 @@
 # 多个 region 共享资源
 
-状态：部分已整理（设计已定；块缓存已共享，线程池与 memtable 额度未写）
+状态：部分已整理（设计已定；块缓存、flush 池与 compaction 池已共享，memtable 全局额度未写）
 
 ## 位置
 
@@ -263,13 +263,33 @@ WAL 重放可能留下多张冻结表。共享 flush 池在 `Db::open` 成功返
 
 对可重试的失败，worker 结束本次回调，由共享调度器在到期后重新提交。等待期间 worker 可以处理其他 region。每个 region 最多保留一条待重试通知，首次延迟以原轮询间隔 50 毫秒为起点，连续失败时延长，成功后重置。任务停止后，旧的重试通知也受同一停止标记约束。
 
+### compaction 池的接入、重排与失败重试
+
+compaction 池与 flush 池复用同一套通用调度器（`engine/src/scheduler.rs`），在 `SharedResources` 中各自独立懒初始化：线程分别命名为 `lsm-flush-{index}` 与 `lsm-compaction-{index}`。策略为 `NoCompaction` 的库不登记合并任务，也不触发 compaction 池创建。
+
+**四处唤醒入口（不再轮询）**：
+- flush 提交新 SST 时（`flush_next` 返回 `Ok(true)`，或 `Cleanup { wrote_sst: true }` 失败但新状态已提交；空表不叫醒）；
+- `Db::open` 完成恢复和全部可能失败的初始化后，若 `has_pending_compaction()` 为真，提交一次通知；
+- 合并回调单次最多调用一次 `compact_next()`，提交成功后若仍有待合并任务，向调度器返回 `TaskOutcome::Reschedule`，调度器清除退避并在同一把任务锁内检查未停止、未排队后将其放回就绪队尾（时间片轮转）；
+- 可重试失败后由调度器按指数退避重新排队。
+
+**失败分类**：
+
+| 失败位置 | 引擎的处理 |
+| --- | --- |
+| `Prepare`（读输入 SST、写新 SST、同步目录） | 状态与 MANIFEST 未变，半成品新 SST 是孤儿（重开时清理）。`Error::Io` 返回 `Retry` 退避重试；其余错误（如 `Corruption`）返回 `Stop`。 |
+| `Manifest`（`commit_state` 追加/同步，含 trivial move） | 记录落盘结果不确定，返回 `Stop` 永久停止本 region 的后台合并。 |
+| `Cleanup`（删除已摘出状态的旧 SST） | 新状态已提交，旧文件重开时按 MANIFEST 清理；上报错误后视为本步完成，按 `has_pending_compaction()` 决定 `Reschedule` 或 `Done`。 |
+
+**关闭顺序**：`Db::close` 与 `Drop` 均先调用 `compaction.stop_and_wait()`，再调用 `flush.stop_and_wait()`。先置上 compaction 的停止标记，确保在途 flush 收尾时即使调用 `compaction.notify()` 也不会启动新的合并，之后 `close` 自身同步刷盘也不会再触发合并。
+
 ## 本项目的做法
 
 已定：
 
 - engine 里新增共享资源结构，`Db` 打开时接收它；`Store` 建一份分给每个 region；单独使用的 `Db` 是只有一个成员的共享资源，不留两条代码路径。
 - 块缓存整个引擎一个；SST 写出时生成 128 位随机 ID 存进文件（格式升到版本 3），缓存键为 `(文件 ID, 块的偏移)`；这一步只定键的形式，索引与 filter 进缓存留在欠账里。
-- 共享资源是 `engine/src/resources.rs` 的 `SharedResources`，以 `Arc` 传；`LsmStorage::open` 与 `Db::open` 多一个参数 `resources`，`Db::resources()` 取回它。资源的总量在 `SharedOptions`（现在只有 `block_cache_size`），`LsmStorageOptions` 不再有块缓存的容量。
+- 共享资源是 `engine/src/resources.rs` 的 `SharedResources`，以 `Arc` 传；`LsmStorage::open` 与 `Db::open` 多一个参数 `resources`，`Db::resources()` 取回它。资源的总量在 `SharedOptions`（`block_cache_size`、`flush_workers`、`compaction_workers`），`LsmStorageOptions` 不再有块缓存的容量。
 - `Store` 按 `StoreOptions::shared` 建一份给全部 region；元数据库另建一份、不带缓存。占用由 `SharedResources::block_cache_usage`（`Store::block_cache_usage`）整体报，`Db` 与 `RegionUsage` 不再报块缓存。
 - 删掉的文件、关掉的库，它们的块不主动清出，留给淘汰。
 - 基准的两种预算：`split` 是一整份共享缓存（R02 之前是平分成 N 份），`per-region` 是一整份乘以 region 数；memtable 上限在第 4 步之前照旧。
@@ -280,13 +300,12 @@ WAL 重放可能留下多张冻结表。共享 flush 池在 `Db::open` 成功返
 - flush 与 compaction 各一个固定线程数的池，线程从共享队列自己取活；消息的含义是"去看一眼"；每个 region 的每类任务各有一份 `{stopped, queued, running}` 加条件变量，入队去重、出队清 `queued`、停 region 时等在途任务。
 - 通用调度器在 `engine/src/scheduler.rs`。队列持有 `Arc<RegionTaskRegistration>`，worker 出队后释放队列锁，再检查该任务的状态。活跃任务可以重新入队，所以同一个 region 的回调可能被两个 worker 同时进入。调度器负责通知去重，实际 flush 的互斥由引擎的 `flush_lock` 保证。
 - flush 回调捕获 `Weak<LsmStorage>`，由 worker 在获准开工后临时取得强引用，见上文“flush 回调怎样找到自己的引擎”。
-- compaction 由 flush 写出文件、region 打开、合并失败重试、分裂之后这几处叫醒，不再轮询；每次做一个任务，还有活就放回队尾；池子大小就是全引擎的合并并发上限。
+- compaction 回调同样捕获 `Weak<LsmStorage>`，由 flush 提交新 SST、region 打开恢复、合并完成后 `TaskOutcome::Reschedule` 排回队尾、可重试失败退避重试这几处叫醒，不再轮询；每次做一个任务，池子大小就是全引擎的合并并发上限；失败按 `Prepare` / `Manifest` / `Cleanup` 分类，见上文“compaction 池的接入、重排与失败重试”。
 - memtable 全局计数，超额时按大小挑 region 冻结并 flush，降到低水位为止。
 - SST 的目标大小与 memtable 上限脱钩，是一个固定值；多 region 基准平分资源时它也保持整份。
 
 待定（到对应的步骤再定）：
 
-- compaction 的失败分类与重试策略留到接入合并池时确定。
 - memtable 额度要不要加按时间的兜底、要不要做写入等待。
 
 ## 工业对照
@@ -299,6 +318,7 @@ WAL 重放可能留下多张冻结表。共享 flush 池在 `Db::open` 成功返
   - `src/mito2/src/flush.rs` 的 `WriteBufferManagerImpl`：`reserve_mem`（写入）、`schedule_free_mem`（冻结，移出可写部分）、`free_mem`（释放）；`should_flush_engine`、`should_stall`、`flush_limit`（总额度的一半）。
   - `src/mito2/src/worker/handle_flush.rs` 的 `flush_regions_on_engine_full`：先 flush 超过 `auto_flush_interval` 没 flush 的，再按 memtable 大小从大到小，直到低于 `flush_limit`。
   - 文件 ID 是 UUID（`src/store-api/src/storage/file.rs` 的 `FileId`），全局唯一；SST 元数据缓存键为 `(RegionId, FileId)`（`src/mito2/src/cache.rs` 的 `SstMetaKey`）。
+  - `src/mito2/src/worker/handle_flush.rs` 的 `handle_flush_finished` 在 flush 完成后调用 `schedule_compaction`，`src/mito2/src/worker/handle_compaction.rs` 的 `handle_compaction_finished` 在单次合并结束后再调度下一次合并。
   - `src/mito2/src/worker.rs` 的 `WorkerGroup::start` 按 region ID 把 region 映射到固定数量的 worker（`region_id_to_index`）；`src/mito2/src/memtable/bulk.rs` 的 `CompactDispatcher` 是 #9932 修过的并发上限。
 - **RocksDB**：Env 的高、低优先级线程池分别跑 flush 与 compaction；每个后台任务只做一次合并；块缓存键与文件路径无关，硬链接、备份后仍能命中。
 
@@ -319,4 +339,4 @@ WAL 重放可能留下多张冻结表。共享 flush 池在 `Db::open` 成功返
 
 - TiKV（commit `6cdd89619`）：`src/config/mod.rs`（`CfResources`、`build_shared_rocks_env`、`write_buffer_flush_oldest_first`）。
 - GreptimeDB（`references/greptimedb/`）：`src/mito2/src/flush.rs`、`src/mito2/src/worker/handle_flush.rs`、`src/mito2/src/worker.rs`、`src/mito2/src/memtable/bulk.rs`、`src/mito2/src/cache.rs`、`src/store-api/src/storage/file.rs`。
-- 本项目：`engine/src/resources.rs`（`SharedResources`）、`engine/src/db.rs`（原来的两个后台线程）、`engine/src/table.rs`（`BlockCache`）、`store/src/store.rs`（每个 region 一个 `Db`，共用一份 `SharedResources`）。
+- 本项目：`engine/src/resources.rs`（`SharedResources`）、`engine/src/scheduler.rs`（通用调度器）、`engine/src/db.rs`（`RegionFlush` 与 `RegionCompaction`）、`engine/src/table.rs`（`BlockCache`）、`store/src/store.rs`（每个 region 一个 `Db`，共用一份 `SharedResources`）。
