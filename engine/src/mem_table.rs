@@ -8,8 +8,9 @@
 
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use bytes::Bytes;
 use crossbeam_skiplist::SkipMap;
@@ -17,6 +18,7 @@ use crossbeam_skiplist::SkipMap;
 use crate::error::Result;
 use crate::iterators::StorageIterator;
 use crate::wal::Wal;
+use crate::write_buffer::WriteBufferManager;
 
 pub struct MemTable {
     /// 表的编号，与 SST 共用一个计数器，所以不会与任何文件重名。WAL 的文件名就是它。
@@ -31,24 +33,51 @@ pub struct MemTable {
     /// 重放得到的表与崩溃前的一样。没有 WAL 时只有多对的批次用它，让一批批整批先后生效；
     /// 单条写入之间不排队。
     write_lock: Mutex<()>,
+    /// 所属共享资源的全局 memtable 额度管理器；单独建表测试时为 `None`。
+    write_buffer: Option<Arc<WriteBufferManager>>,
+    /// 是否已从可写转为冻结（或从 WAL 恢复出来时一出生就是冻结态）。
+    /// 用于确保从可写账划出的操作最多执行一次。
+    frozen: AtomicBool,
+    /// 这张表第一次写入的时间，供全局额度的冷表年龄兜底使用；空表为 `None`。
+    first_write_at: OnceLock<Instant>,
 }
 
 impl MemTable {
     /// 一张没有 WAL 的空表，写入只进内存。
     pub fn new(id: usize) -> Self {
+        Self::new_with_buffer(id, None)
+    }
+
+    /// 一张带可选全局记账器的空表（初始为可写态）。
+    pub(crate) fn new_with_buffer(
+        id: usize,
+        write_buffer: Option<Arc<WriteBufferManager>>,
+    ) -> Self {
         Self {
             id,
             map: SkipMap::new(),
             approximate_size: AtomicUsize::new(0),
             wal: None,
             write_lock: Mutex::new(()),
+            write_buffer,
+            frozen: AtomicBool::new(false),
+            first_write_at: OnceLock::new(),
         }
     }
 
     /// 一张带 WAL 的空表：在 `path` 新建 WAL 文件并同步所在的目录。文件已经存在时返回错误。
     pub fn create_with_wal(id: usize, path: &Path) -> Result<Self> {
+        Self::create_with_wal_with_buffer(id, path, None)
+    }
+
+    /// 一张带 WAL 与可选全局记账器的空表（初始为可写态）。
+    pub(crate) fn create_with_wal_with_buffer(
+        id: usize,
+        path: &Path,
+        write_buffer: Option<Arc<WriteBufferManager>>,
+    ) -> Result<Self> {
         let wal = Wal::create(path)?;
-        let mut table = Self::new(id);
+        let mut table = Self::new_with_buffer(id, write_buffer);
         table.wal = Some(wal);
         Ok(table)
     }
@@ -58,8 +87,21 @@ impl MemTable {
     /// 末尾写了一半的记录被截掉（见 [`Wal::recover`]）；中间损坏时返回
     /// [`crate::error::Error::Corruption`]。
     pub fn recover_from_wal(id: usize, path: &Path) -> Result<Self> {
+        Self::recover_from_wal_with_buffer(id, path, None)
+    }
+
+    /// 从 `path` 的 WAL 重建一张表并接入全局记账器。
+    ///
+    /// 重放出的表直接进入冻结列表等待刷盘，因此在重放前就标为已冻结：
+    /// 重放记录只计入全局总账，不计入可写账；若重放中途出错，析构会自动退回已记入的总账。
+    pub(crate) fn recover_from_wal_with_buffer(
+        id: usize,
+        path: &Path,
+        write_buffer: Option<Arc<WriteBufferManager>>,
+    ) -> Result<Self> {
         let (wal, batches) = Wal::recover(path)?;
-        let mut table = Self::new(id);
+        let mut table = Self::new_with_buffer(id, write_buffer);
+        table.frozen.store(true, Ordering::Relaxed);
         for batch in batches {
             for (key, value) in batch {
                 table.insert(&key, &value);
@@ -152,8 +194,46 @@ impl MemTable {
     fn insert(&self, key: &[u8], value: &[u8]) {
         self.map
             .insert(Bytes::copy_from_slice(key), Bytes::copy_from_slice(value));
-        self.approximate_size
-            .fetch_add(key.len() + value.len(), Ordering::Relaxed);
+        let bytes = key.len() + value.len();
+        self.approximate_size.fetch_add(bytes, Ordering::Relaxed);
+        self.on_insert(bytes);
+    }
+
+    /// 每次插入表后的生命周期钩子：
+    /// 1. 首次写入时记录 `first_write_at`（用 `OnceLock::get_or_init`）；
+    /// 2. 若接入了 `write_buffer`，按 `frozen` 状态区分调用：
+    ///    - 未冻结（正常可写表）：`record_write(bytes)`（两本账同增）；
+    ///    - 已冻结（WAL 恢复重放）：`record_recovered(bytes)`（只增总账）。
+    fn on_insert(&self, bytes: usize) {
+        self.first_write_at.get_or_init(Instant::now);
+        if let Some(write_buffer) = &self.write_buffer {
+            if self.frozen.load(Ordering::Relaxed) {
+                write_buffer.record_recovered(bytes);
+            } else {
+                write_buffer.record_write(bytes);
+            }
+        }
+    }
+
+    /// 将这张表标记为冻结，并把它的大小从全局可写账中划出（最多执行一次，幂等）。
+    ///
+    /// 并发不变量：由引擎在 `state` 的写锁内调用，确保此时没有任何线程正在往这张旧表里写入，
+    /// 读出的 `approximate_size` 即为这张表的最终大小，之后不会再增长。
+    /// 也由 [`Drop`] 兜底调用，处理未经过冻结就被直接释放的表。
+    pub(crate) fn mark_frozen(&self) {
+        if self
+            .frozen
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && let Some(write_buffer) = &self.write_buffer
+        {
+            write_buffer.release_active(self.approximate_size.load(Ordering::Relaxed));
+        }
+    }
+
+    /// 这张表首次写入的时间；尚未写入任何记录时返回 `None`。
+    pub(crate) fn first_write_at(&self) -> Option<Instant> {
+        self.first_write_at.get().copied()
     }
 
     /// 查找一个 key。
@@ -183,6 +263,17 @@ impl MemTable {
         let mut range = self.map.range::<[u8], _>((lower, upper));
         let entry = range.next()?;
         Some((entry.key().clone(), entry.value().clone()))
+    }
+}
+
+impl Drop for MemTable {
+    /// 表彻底离开内存时自动平账：先兜底调用 [`MemTable::mark_frozen`]（若生前未冻结过，
+    /// 顺手把可写账划清），再从全局总账扣除这张表的全部字节数。
+    fn drop(&mut self) {
+        self.mark_frozen();
+        if let Some(write_buffer) = &self.write_buffer {
+            write_buffer.release_total(self.approximate_size.load(Ordering::Relaxed));
+        }
     }
 }
 
@@ -753,5 +844,100 @@ mod tests {
         assert!(!table.sync_wal_to(second).unwrap());
         assert!(!table.sync_wal().unwrap());
         assert_eq!(MemTable::new(3).put_batch(&[(b"a", b"1")]).unwrap(), 0);
+    }
+
+    // 写入同时记入两本账并记录首写时间；冻结幂等划出可写账；析构后总账归零。
+    #[test]
+    fn memtable_accounting_releases_active_on_freeze_and_total_on_drop() {
+        use crate::write_buffer::{MemtableUsage, WriteBufferManager};
+
+        let manager = Arc::new(WriteBufferManager::new(1000, None));
+        let table = MemTable::new_with_buffer(1, Some(Arc::clone(&manager)));
+        assert_eq!(table.first_write_at(), None);
+        assert_eq!(manager.usage(), MemtableUsage::default());
+
+        table.put(b"k1", b"val1").unwrap();
+        let first_at = table.first_write_at().expect("首次写入应记录时间");
+        table.put(b"k2", b"value2").unwrap();
+        assert_eq!(
+            table.first_write_at(),
+            Some(first_at),
+            "后续写入不覆盖首写时间"
+        );
+
+        let expected_bytes = (2 + 4) + (2 + 6);
+        assert_eq!(
+            manager.usage(),
+            MemtableUsage {
+                total_bytes: expected_bytes,
+                active_bytes: expected_bytes,
+            }
+        );
+
+        table.mark_frozen();
+        // 重复调用应幂等，不重复扣减。
+        table.mark_frozen();
+        assert_eq!(
+            manager.usage(),
+            MemtableUsage {
+                total_bytes: expected_bytes,
+                active_bytes: 0,
+            }
+        );
+
+        drop(table);
+        assert_eq!(manager.usage(), MemtableUsage::default());
+    }
+
+    // 未冻结的表直接被释放（例如 Db 不调 close 直接 drop），两本账一并归零不泄漏。
+    #[test]
+    fn dropping_unfrozen_memtable_releases_both_active_and_total() {
+        use crate::write_buffer::{MemtableUsage, WriteBufferManager};
+
+        let manager = Arc::new(WriteBufferManager::new(1000, None));
+        {
+            let table = MemTable::new_with_buffer(1, Some(Arc::clone(&manager)));
+            table.put(b"key", b"value").unwrap();
+            assert_eq!(
+                manager.usage(),
+                MemtableUsage {
+                    total_bytes: 8,
+                    active_bytes: 8,
+                }
+            );
+        }
+        assert_eq!(manager.usage(), MemtableUsage::default());
+    }
+
+    // 从 WAL 重放恢复的表一出生就是冻结态，只占总账不占可写账；析构后总账归零。
+    #[test]
+    fn recovered_memtable_from_wal_counts_only_toward_total_and_clears_on_drop() {
+        use crate::write_buffer::{MemtableUsage, WriteBufferManager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("00001.wal");
+        {
+            let table = MemTable::create_with_wal(1, &path).unwrap();
+            table.put(b"aa", b"111").unwrap();
+            table.put(b"bb", b"2222").unwrap();
+        }
+
+        let manager = Arc::new(WriteBufferManager::new(1000, None));
+        {
+            let recovered =
+                MemTable::recover_from_wal_with_buffer(1, &path, Some(Arc::clone(&manager)))
+                    .unwrap();
+            assert_eq!(
+                manager.usage(),
+                MemtableUsage {
+                    total_bytes: (2 + 3) + (2 + 4),
+                    active_bytes: 0,
+                }
+            );
+            // 再次 mark_frozen 也不应误扣 active_bytes。
+            recovered.mark_frozen();
+            assert_eq!(manager.usage().active_bytes, 0);
+        }
+        assert_eq!(manager.usage(), MemtableUsage::default());
     }
 }

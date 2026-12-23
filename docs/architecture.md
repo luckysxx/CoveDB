@@ -39,23 +39,24 @@ SST 与 memtable 共用一个编号计数器，所以 `.sst` 和 `.wal` 的编�
                              block          数据块的格式
 
  error、stats：所有模块都可以用
- resources：db、lsm_storage 打开时接收，table 用它的块缓存
+ resources：db、lsm_storage 打开时接收，包含块缓存、共享调度池与 write_buffer（memtable 全局额度）
 ```
 
 | 模块 | 负责 | 不负责 |
 | --- | --- | --- |
-| [`db`](../engine/src/db.rs) | `Db` 句柄；向共享 flush 与 compaction 池登记、唤醒、停止本库任务；`close` | 数据怎样组织 |
+| [`db`](../engine/src/db.rs) | `Db` 句柄；向共享 flush/compaction 池及全局 memtable 额度登记、唤醒、停止本库任务；`close` | 数据怎样组织 |
 | [`lsm_storage`](../engine/src/lsm_storage.rs) | `LsmStorage` 与 `LsmStorageState`；写入、同步、冻结、flush、点查、扫描、打开与恢复；换状态的协议 | 起线程；决定合并什么 |
 | [`lsm_storage/compact`](../engine/src/lsm_storage/compact.rs) | 按任务读输入、写新 SST、换状态、删旧文件；全量合并 | 决定合并什么 |
 | [`compaction`](../engine/src/compaction.rs) 与 [`compaction/`](../engine/src/compaction) | 看一份 `LsmStorageState`，给出一个任务或者 `None` | 读写文件、拿锁、改状态 |
 | [`manifest`](../engine/src/manifest.rs) | 记录的编码、追加并同步、残尾截断、重放成文件列表 | 打开 SST |
-| [`mem_table`](../engine/src/mem_table.rs) | 跳表；"追加 WAL 再插入"的顺序；表上的游标 | 什么时候冻结 |
+| [`mem_table`](../engine/src/mem_table.rs) | 跳表；"追加 WAL 再插入"的顺序；表上的游标；首写时间与两本账生命周期平账 | 什么时候冻结 |
 | [`wal`](../engine/src/wal.rs) | WAL 记录的编码、追加、group commit、恢复 | 属于哪张表、什么时候删 |
 | [`table`](../engine/src/table.rs) | SST 的构建、打开、读块；块缓存；Bloom filter；校验和；格式版本 | 文件放在哪一层 |
 | [`block`](../engine/src/block.rs) | 块内记录的格式、前缀压缩、块上的游标 | 块在文件里的位置 |
 | [`iterators`](../engine/src/iterators.rs) | `StorageIterator` 接口；`MergeIterator`、`TwoMergeIterator`、`SstConcatIterator` | 墓碑与上界 |
 | [`lsm_iterator`](../engine/src/lsm_iterator.rs) | 跳过墓碑，在扫描范围的上界停下 | 归并 |
-| [`resources`](../engine/src/resources.rs) | `SharedResources`：多个库共用的资源（块缓存、flush 池、compaction 池），打开每个库时传入；`SharedOptions` 是资源的总量 | 每个库自己的选项（在 `LsmStorageOptions`） |
+| [`resources`](../engine/src/resources.rs) | `SharedResources`：多个库共用的资源（块缓存、flush 池、compaction 池、memtable 全局额度），打开每个库时传入；`SharedOptions` 是资源的总量 | 每个库自己的选项（在 `LsmStorageOptions`） |
+| [`write_buffer`](../engine/src/write_buffer.rs) | `WriteBufferManager`：跨 region 的 memtable 两本账计数、双水位判定、防惊群挑选协调（超龄冷表兜底 + 按大小从大到小） | 具体的冻结与刷盘实现 |
 | [`error`](../engine/src/error.rs) | `Error` 枚举：`Io`、`Corruption`、`IncompatibleOptions`、`InvalidArgument` | |
 | [`stats`](../engine/src/stats.rs) | 原子计数器与快照，算三种放大 | |
 
@@ -78,7 +79,7 @@ pub struct LsmStorage {
     compaction_lock: Mutex<()>,          // 同一时刻只做一次合并
     path: PathBuf,
     next_sst_id: AtomicUsize,            // SST 与 memtable 共用的编号
-    resources: Arc<SharedResources>,     // 与别的库共用：块缓存、flush 池、compaction 池
+    resources: Arc<SharedResources>,     // 与别的库共用：块缓存、flush 池、compaction 池、memtable 全局额度
     stats: Arc<Stats>,
     options: LsmStorageOptions,
 }
@@ -114,7 +115,7 @@ pub struct LsmStorageState {
 
 ### `Db`：对外的句柄
 
-`Db` 持有 `Arc<LsmStorage>`，以及当前 region 在共享 flush 池与共享 compaction 池（开启自动合并时）的登记。它的读写方法直接转给 `LsmStorage`；写入冻结一张表时提交 flush 登记，后台 flush 提交新 SST 时提交 compaction 登记。
+`Db` 持有 `Arc<LsmStorage>`，以及当前 region 在共享 flush 池、共享 compaction 池（开启自动合并时）和全局 memtable 额度管理器里的登记。它的读写方法直接转给 `LsmStorage`；写入冻结一张表时提交 flush 登记并检查全局 memtable 水位，后台 flush 提交新 SST 时提交 compaction 登记。
 
 线程的生命周期和锁顺序见[线程与并发](concurrency.md)。
 
@@ -139,8 +140,8 @@ Db::put / delete / write_batch(_opt)
       └─ try_freeze                    大小没到上限时直接返回
          └─ [state_lock] 再看一次当前的表 → force_freeze_memtable
             ├─ 分配编号，新建 memtable 和它的 WAL（create_new，并同步目录）
-            └─ [state 写] 可写的表插到 imm_memtables 开头，换上新表
-Db：冻结了就提交本 region 的 flush 登记
+            └─ [state 写] 旧表 mark_frozen（划出全局可写账），插到 imm_memtables 开头，换上新表
+Db：本库冻结则提交 flush 登记；随后检查全局 memtable 水位，超限时挑超龄冷表与最大表冻结并通知刷盘
 ```
 
 开启 WAL 时，成功追加的记录可在进程崩溃后重放；未同步的记录在断电时可能丢失。关闭 WAL 时，尚未 flush 的表只在内存里。写入一旦插进跳表，别的线程就能读到。一个批次是 WAL 里的一条记录，崩溃后整批都在或者都不在；但并发的读者可能读到半批（[笔记 L15](../notes/15-write-batch-and-checksums.md)）。
@@ -179,6 +180,7 @@ flush worker：flush_callback          冻结列表不空就一直做
       │  ├─ 复制状态，从末尾拿掉这张表（断言就是刚才写的那张）
       │  ├─ 新 SST 插到 L0 开头（tiered：作为新 tier 插到 levels 开头）
       │  └─ commit_state：VersionEdit { added, placement, flushed_memtable_id: 表的编号 }
+      ├─ 锁外显式释放旧 memtable 引用（无扫描游标持有时即触发 Drop 扣回全局总账）
       └─ 删掉这张表的 WAL
 ```
 

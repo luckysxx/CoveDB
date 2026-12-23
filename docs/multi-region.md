@@ -17,4 +17,4 @@ Router 将写批次按 region 分组。一个 region 先检查整组 key，全�
 
 `meta/` 是独立的元数据库，保存 region 记录和下一个可用 ID。首次打开时按切分点创建各 region 的目录，同步目录后用一个 MetaEdit 发布全部记录。重开时以记录为准，检查正常 region 是否完整覆盖 key 空间；正常记录缺少对应目录会报损坏，孤立的数字目录可以清理。[元数据库](../store/src/meta.rs)
 
-同一个 Store 的数据 region 共用块缓存，元数据库使用独立资源。数据 region 还共用 flush 池，每个 Db 管理自己的 flush 登记与可选的 compaction 线程，见[线程与并发](concurrency.md)。共享 flush 池的接入方案见 [R02 设计笔记](../notes/r02-shared-resources.md)。
+同一个 Store 的数据 region 共用块缓存、flush 池、compaction 池与 memtable 全局额度，元数据库使用独立的不带缓存、不限额的资源。每个 Db 管理自己在共享池与全局额度里的登记，见[线程与并发](concurrency.md)。共享资源的完整设计见 [R02 设计笔记](../notes/r02-shared-resources.md)。

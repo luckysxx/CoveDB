@@ -26,6 +26,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Instant;
 
 use bytes::Bytes;
 
@@ -46,6 +47,7 @@ use crate::resources::SharedResources;
 use crate::stats::{Stats, StatsSnapshot};
 use crate::table::{FileMeta, FileObject, SsTable, SsTableBuilder, SsTableIterator, key_hash};
 use crate::wal;
+use crate::write_buffer::WriteBufferManager;
 
 /// flush 失败的位置决定后台能否重做这一张表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,7 +296,8 @@ impl LsmStorage {
         remove_unlisted_ssts(path, &layout)?;
 
         // 还没写成 SST 的表：重放高水位之上的 WAL，新的在前，都作为冻结的表等 flush。
-        let imm_memtables = recover_memtables(path, &layout)?;
+        let write_buffer = Some(Arc::clone(resources.write_buffer()));
+        let imm_memtables = recover_memtables(path, &layout, write_buffer.clone())?;
 
         // 可写的表也要一个编号。两边各知道一部分编号：manifest 记着 flush 与合并分给 SST 的，
         // 还在的 WAL 是冻结时分给表的、不进 manifest。取两者中较大的往后分，谁都不重名，
@@ -308,7 +311,7 @@ impl LsmStorage {
         };
         let memtable_id = next_sst_id;
         next_sst_id += 1;
-        let memtable = new_memtable(path, memtable_id, options.enable_wal)?;
+        let memtable = new_memtable(path, memtable_id, options.enable_wal, write_buffer)?;
         let initial_state = LsmStorageState {
             memtable: Arc::new(memtable),
             imm_memtables,
@@ -740,6 +743,30 @@ impl LsmStorage {
         Ok(true)
     }
 
+    /// 当前可写 memtable 的估算大小与首次写入时间，供全局额度挑选使用。
+    pub(crate) fn active_memtable_info(&self) -> (usize, Option<Instant>) {
+        let snapshot = self.snapshot();
+        (
+            snapshot.memtable.approximate_size(),
+            snapshot.memtable.first_write_at(),
+        )
+    }
+
+    /// 如果当前可写 memtable 非空就冻结它，返回本次是否真的冻结了一张表。
+    ///
+    /// 供全局 memtable 额度挑选调用：空表不白冻，也不会多发一次 flush 通知。
+    pub(crate) fn freeze_if_nonempty(&self) -> Result<bool> {
+        if self.snapshot().memtable.approximate_size() == 0 {
+            return Ok(false);
+        }
+        let state_lock = self.state_lock.lock().unwrap();
+        if self.snapshot().memtable.approximate_size() == 0 {
+            return Ok(false);
+        }
+        self.force_freeze_memtable(&state_lock)?;
+        Ok(true)
+    }
+
     /// 不管可写的表有多大，现在就冻结它。表是空的也照样冻结：flush 遇到空表会直接丢掉。
     ///
     /// 开了 WAL 时要为新表建 WAL 文件，失败时返回错误，状态不变。
@@ -780,20 +807,19 @@ impl LsmStorage {
         // 这中间不能有另一次 flush 插进来。冻结不受影响，它只往列表的开头加。
         let _flush_lock = self.flush_lock.lock().unwrap();
 
-        // 最旧的冻结表在列表的末尾。
-        let snapshot = self.snapshot();
-        let memtable = match snapshot.imm_memtables.last() {
-            Some(memtable) => Arc::clone(memtable),
-            None => return Ok(false),
+        // 最旧的冻结表在列表的末尾；取完指针即释放旧快照，避免把整份旧状态握到 flush 结束。
+        let Some(memtable) = self.snapshot().imm_memtables.last().cloned() else {
+            return Ok(false);
         };
 
         // 写文件：墓碑照常写进去，更旧的 SST 里可能还有这个 key 的值，要靠它盖住。
         // 不限大小，一张表写成一个文件；表是空的时候不写，得到 None。
-        let mut memtable_iter =
-            MemTableIterator::new(Arc::clone(&memtable), Bound::Unbounded, Bound::Unbounded);
-        let mut ssts = self
-            .write_ssts(&mut memtable_iter, usize::MAX, false)
-            .map_err(|e| FlushStage::Prepare.failure(e))?;
+        let mut ssts = {
+            let mut memtable_iter =
+                MemTableIterator::new(Arc::clone(&memtable), Bound::Unbounded, Bound::Unbounded);
+            self.write_ssts(&mut memtable_iter, usize::MAX, false)
+                .map_err(|e| FlushStage::Prepare.failure(e))?
+        };
         assert!(ssts.len() <= 1, "不限大小时最多写出一个文件");
         let sst = ssts.pop();
         let wrote_sst = sst.is_some();
@@ -828,7 +854,9 @@ impl LsmStorage {
         // Some(x) → [x]，None → []：有没有文件都走下面同一段。
         let added: Vec<Arc<SsTable>> = sst.into_iter().collect();
         let mut edit = self.version_edit(std::iter::empty(), &added, placement);
-        edit.flushed_memtable_id = Some(memtable.id());
+        let memtable_id = memtable.id();
+        let has_wal = memtable.has_wal();
+        edit.flushed_memtable_id = Some(memtable_id);
         for sst in added {
             if self.options.compaction.flush_to_l0() {
                 new_state.l0_sstables.insert(0, sst);
@@ -839,11 +867,13 @@ impl LsmStorage {
         self.commit_state(&mut manifest, new_state, edit)
             .map_err(|e| FlushStage::Manifest.failure(e))?;
         drop(manifest);
+        // 新状态已经发布且旧表已从状态摘除，先释放旧 memtable（归还全局总账），再去删 WAL。
+        drop(memtable);
 
         // 先记高水位、后删文件：删之前崩溃，重启时它在高水位以下，同样被删掉；反过来的话，
         // 删了文件、高水位还没记下时崩溃，这张表的写入就丢了。
-        if memtable.has_wal() {
-            std::fs::remove_file(wal_path(&self.path, memtable.id()))
+        if has_wal {
+            std::fs::remove_file(wal_path(&self.path, memtable_id))
                 .map_err(|e| FlushStage::Cleanup { wrote_sst }.failure(e))?;
         }
         Ok(wrote_sst)
@@ -912,11 +942,20 @@ impl LsmStorage {
     /// 状态不变。旧表的 WAL 不在这里同步，由 [`LsmStorage::sync`] 负责。
     pub fn force_freeze_memtable(&self, _state_lock: &MutexGuard<'_, Manifest>) -> Result<()> {
         let id = self.allocate_sst_id();
-        let new_memtable = Arc::new(new_memtable(&self.path, id, self.options.enable_wal)?);
+        let new_memtable = Arc::new(new_memtable(
+            &self.path,
+            id,
+            self.options.enable_wal,
+            Some(Arc::clone(self.resources.write_buffer())),
+        )?);
 
         let mut guard = self.state.write().unwrap();
         let mut new_state = guard.as_ref().clone();
         let old_memtable = Arc::clone(&new_state.memtable);
+        // 关键并发不变量：必须在持有 `state` 写锁期间划出旧表的可写账。
+        // 所有写入都持有 `state` 读锁，因此在写锁内绝不会有在途写入再增加 `old_memtable` 的大小，
+        // 此时读到的估算大小就是旧表的最终值，不会漂移。
+        old_memtable.mark_frozen();
         // 冻结列表新的在前：刚冻结的这张最新。
         new_state.imm_memtables.insert(0, old_memtable);
         new_state.memtable = new_memtable;
@@ -942,11 +981,16 @@ fn wal_path(dir: &Path, id: usize) -> PathBuf {
 }
 
 /// 一张编号为 `id` 的空 memtable；`enable_wal` 时同时在 `dir` 里建好它的 WAL。
-fn new_memtable(dir: &Path, id: usize, enable_wal: bool) -> Result<MemTable> {
+fn new_memtable(
+    dir: &Path,
+    id: usize,
+    enable_wal: bool,
+    write_buffer: Option<Arc<WriteBufferManager>>,
+) -> Result<MemTable> {
     if enable_wal {
-        MemTable::create_with_wal(id, &wal_path(dir, id))
+        MemTable::create_with_wal_with_buffer(id, &wal_path(dir, id), write_buffer)
     } else {
-        Ok(MemTable::new(id))
+        Ok(MemTable::new_with_buffer(id, write_buffer))
     }
 }
 
@@ -1060,7 +1104,11 @@ fn list_wal_ids(dir: &Path) -> Result<Vec<usize>> {
 ///
 /// 编号不超过 `layout.flushed_memtable_id`（高水位）的 WAL 已经写成 SST：删掉，不重放，
 /// 否则旧的值会盖住更新的 SST。其余的按编号从小到大逐个重放。
-fn recover_memtables(dir: &Path, layout: &RecoveredLayout) -> Result<Vec<Arc<MemTable>>> {
+fn recover_memtables(
+    dir: &Path,
+    layout: &RecoveredLayout,
+    write_buffer: Option<Arc<WriteBufferManager>>,
+) -> Result<Vec<Arc<MemTable>>> {
     let mut memtables = Vec::new();
     let mut ids = list_wal_ids(dir)?;
     // 从旧到新重放；read_dir 给出的顺序没有保证。
@@ -1074,9 +1122,10 @@ fn recover_memtables(dir: &Path, layout: &RecoveredLayout) -> Result<Vec<Arc<Mem
             std::fs::remove_file(wal_path(dir, id))?;
             continue;
         }
-        memtables.push(Arc::new(MemTable::recover_from_wal(
+        memtables.push(Arc::new(MemTable::recover_from_wal_with_buffer(
             id,
             &wal_path(dir, id),
+            write_buffer.clone(),
         )?));
     }
     // 冻结列表新的在前。

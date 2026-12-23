@@ -416,15 +416,15 @@ fn sst_files_in(dir: &Path) -> (usize, u64) {
 
 /// 被测对象为 store 时，资源怎样分给各个 region。
 ///
-/// 块缓存从 R02 第 1b 步起全部 region 共用一个，两种给法只差总容量；memtable 上限
-/// 在第 4 步（全局额度）之前仍是每个 region 各一份。
+/// 块缓存、flush/compaction 线程池与 memtable 总额度全部由各 region 共享，
+/// 两种给法只差共享资源的总量（`PerRegion` 按 region 数放大，`Split` 保持与单引擎相同）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Budget {
-    /// 总量随 region 数涨：每个 region 的 memtable 上限和单个引擎一样，共用的块缓存是
-    /// 一整份乘以 region 数。用来看 region 变多时资源涨到多少。
+    /// 总量随 region 数涨：每个 region 的单表上限与单引擎相同，共用的块缓存与
+    /// 全局 memtable 额度均是一整份乘以 region 数。用来看 region 变多时资源涨到多少。
     PerRegion,
-    /// 总量与单个引擎相同：memtable 上限按 region 数平分，共用的块缓存是一整份。
-    /// R02 之前的结果里块缓存也是平分成 N 份，与之后的结果比，看共享带来的差别。
+    /// 总量与单个引擎相同：每个 region 仍保持整份单表上限，共用的块缓存与
+    /// 全局 memtable 额度均是一整份，热点 region 可按需占用冷 region 闲置的额度。
     Split,
 }
 
@@ -466,35 +466,27 @@ impl StoreLayout {
         }
     }
 
-    /// 每个 region 的引擎用的选项：从 `engine.storage_options()` 出发，`Split` 时把
-    /// memtable 上限按 region 数平分，`PerRegion` 时原样不动。块缓存不在这里，
-    /// 见 [`StoreLayout::shared_options`]。
+    /// 每个 region 的引擎用的选项：无论 `Split` 还是 `PerRegion` 都保持与单个引擎相同。
     ///
-    /// SST 的目标大小两种给法下都保持整份：R02 改成 memtable 全局额度之后，flush 出的
-    /// 文件大小随额度变化，SST 的目标大小只能是一个独立的固定值；这里先固定下来，
-    /// 让改动前后只差 memtable 与块缓存的给法。flush 出的文件仍随 memtable 上限变小。
-    ///
-    /// 平分时向下取整，但 memtable 上限至少 1 字节。
+    /// 块缓存与 memtable 全局总额度都在 [`StoreLayout::shared_options`] 里统一控制，
+    /// 不再把每个 region 的单表上限静态除以 region 数，避免热点写入被切成过小的 SST。
     pub fn region_options(&self, engine: &EngineConfig) -> LsmStorageOptions {
-        let mut options = engine.storage_options();
-        if self.budget == Budget::Split {
-            let regions = usize::try_from(self.regions).expect("region 数超出 usize 范围");
-            options.memtable_size_limit = (options.memtable_size_limit / regions).max(1);
-        }
-        options
+        engine.storage_options()
     }
 
-    /// 全部 region 共用的资源：`Split` 时块缓存是 `engine.block_cache_size` 一整份，
-    /// `PerRegion` 时是它乘以 region 数（乘法溢出时取 `usize::MAX`）。为 0（不用）时两种都是 0。
+    /// 全部 region 共用的资源：`Split` 时块缓存与 memtable 全局额度各是一整份，
+    /// `PerRegion` 时均乘以 region 数（乘法溢出时取 `usize::MAX`）。块缓存为 0（不用）时两种都是 0。
     pub fn shared_options(&self, engine: &EngineConfig) -> SharedOptions {
-        // 从单个引擎的那份出发：以后 `SharedOptions` 加了线程数等字段，没特意改的照搬。
+        // 从单个引擎的那份出发：线程数等其他字段没特意改的照搬。
         let mut options = engine.shared_options();
         match self.budget {
-            // 一整份就是单个引擎的那份，不用改。
-            Budget::Split => {}
+            Budget::Split => {
+                options.memtable_memory_limit = engine.memtable_size_limit;
+            }
             Budget::PerRegion => {
                 let regions = usize::try_from(self.regions).expect("region 数超出 usize 范围");
                 options.block_cache_size = engine.block_cache_size.saturating_mul(regions);
+                options.memtable_memory_limit = engine.memtable_size_limit.saturating_mul(regions);
             }
         }
         options
@@ -504,9 +496,8 @@ impl StoreLayout {
 /// 多 region 的 store：每个 region 一个完整的引擎，操作都经过路由层（`Router`），
 /// 和客户端走的路径一样。
 ///
-/// 块缓存全部 region 共用一个（R02 第 1b 步起）；每个 region 仍各有自己的 flush、
-/// compaction 线程，memtable 各算各的，没有总上限。资源怎样分见 [`Budget`]。与 `EngineTarget` 相比，差别是
-/// 路由层（查缓存、带版本号的检查）加上资源被切成了 N 份。
+/// 块缓存、flush/compaction 线程池与 memtable 全局额度全部由各 region 共享。
+/// 资源总量怎样给见 [`Budget`]。
 ///
 /// 不支持 `compact` 负载：store 没有"全部 region 一起全量合并"的入口。
 pub struct StoreTarget {
@@ -609,6 +600,7 @@ impl KvTarget for StoreTarget {
             Budget::Split => "总量与单个引擎相同",
         };
         let memtable_megabytes = options.memtable_size_limit as f64 / (1024.0 * 1024.0);
+        let memtable_budget_megabytes = shared.memtable_memory_limit as f64 / (1024.0 * 1024.0);
         let cache_megabytes = shared.block_cache_size as f64 / (1024.0 * 1024.0);
         let wal = wal_text(&self.config);
         let strategy = strategy_text(&self.config);
@@ -647,7 +639,8 @@ impl KvTarget for StoreTarget {
             )
         };
         Some(format!(
-            "{regions} 个 region，资源{budget}：每个 region 的 memtable 上限 {memtable_megabytes:.2} MB，\
+            "{regions} 个 region，资源{budget}：每个 region 的单表上限 {memtable_megabytes:.2} MB，\
+             全局 memtable 额度 {memtable_budget_megabytes:.2} MB，\
              全部 region 共用的块缓存 {cache_megabytes:.2} MB，{wal}，{strategy}；\
              结束时各 region 合计：memtable {memtable_total_megabytes:.1} MB，{frozen} 张冻结的 memtable 等待落盘，\
              {shape}；块缓存里有 {cached_blocks} 个块（{cached_megabytes:.1} MB）"
@@ -987,8 +980,7 @@ mod tests {
         crate::workload::existing_key(index).to_vec()
     }
 
-    // 每个 region 一整份时选项与单个引擎相同；平分时 memtable 除以 region 数，
-    // SST 的目标大小不变。
+    // 两种预算下单个 region 的单表上限与 SST 目标大小均与单个引擎相同（不再静态平分单表上限）。
     #[test]
     fn region_options_follow_budget() {
         let config = EngineConfig::without_compaction(64 << 20, 64 << 20);
@@ -998,22 +990,12 @@ mod tests {
 
         let whole = config.storage_options();
         assert_eq!(per_region.memtable_size_limit, whole.memtable_size_limit);
-        assert_eq!(split.memtable_size_limit, 16 << 20);
+        assert_eq!(split.memtable_size_limit, whole.memtable_size_limit);
         assert_eq!(split.target_sst_size, whole.target_sst_size);
         assert_eq!(split.block_size, whole.block_size);
     }
 
-    // 平分到不足 1 字节时 memtable 上限取 1。
-    #[test]
-    fn region_options_split_keeps_limits_valid() {
-        let config = EngineConfig::without_compaction(3, 0);
-
-        let split = layout(4, Budget::Split, 100).region_options(&config);
-
-        assert_eq!(split.memtable_size_limit, 1);
-    }
-
-    // 共用的块缓存：平分时是一整份，每个 region 一整份时乘以 region 数；不用缓存时都是 0。
+    // 共用的块缓存与全局 memtable 额度：Split 时各是一整份，PerRegion 时均乘以 region 数（溢出饱和）。
     #[test]
     fn shared_options_follow_budget() {
         let config = EngineConfig::without_compaction(64 << 20, 16 << 20);
@@ -1021,6 +1003,8 @@ mod tests {
         let split = layout(4, Budget::Split, 100).shared_options(&config);
         assert_eq!(per_region.block_cache_size, 64 << 20);
         assert_eq!(split.block_cache_size, 16 << 20);
+        assert_eq!(per_region.memtable_memory_limit, 256 << 20);
+        assert_eq!(split.memtable_memory_limit, 64 << 20);
 
         let no_cache = EngineConfig::without_compaction(64 << 20, 0);
         for budget in [Budget::PerRegion, Budget::Split] {
@@ -1028,9 +1012,10 @@ mod tests {
             assert_eq!(shared.block_cache_size, 0);
         }
 
-        let huge = EngineConfig::without_compaction(64 << 20, usize::MAX / 2);
+        let huge = EngineConfig::without_compaction(usize::MAX / 2, usize::MAX / 2);
         let shared = layout(4, Budget::PerRegion, 100).shared_options(&huge);
         assert_eq!(shared.block_cache_size, usize::MAX);
+        assert_eq!(shared.memtable_memory_limit, usize::MAX);
     }
 
     // 预算的名字与命令行上的写法互相对应，不认识的名字返回 None。

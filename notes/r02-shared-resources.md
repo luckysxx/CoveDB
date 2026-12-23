@@ -1,6 +1,6 @@
 # 多个 region 共享资源
 
-状态：部分已整理（设计已定；块缓存、flush 池与 compaction 池已共享，memtable 全局额度未写）
+状态：已有正文（块缓存、flush 池、compaction 池与 memtable 全局额度均已实现并接入）
 
 ## 位置
 
@@ -227,9 +227,20 @@ manifest 原来只记文件编号，重启时按编号拼出文件名再打开�
 
 ### 计数与水位
 
-- 写入时加；冻结后的表还占着内存，照样算；flush 完、表释放时才减。mito2 分两个计数：`memory_used`（全部）与 `memory_active`（还可写的）。
-- 超额后一直 flush 到一个更低的目标再停（mito2 是总额度的一半）。刚降到上限以下就停，下一次写入又超，会反复触发。
-- 远超额度时让写入等待（stall，mito2 的 `should_stall`），是另一层保护。
+- 冻结不会立刻释放内存，只是把表从“继续接收写入”转为“排队等待落盘”；内存真正归还要等到后台 flush 写出 SST、旧表从状态摘除且没有任何扫描游标继续引用它。
+- 因此记账拆成两本账：
+  - **可写账**（`active_bytes`）：尚未冻结的可写 memtable 之和，用于指挥“何时冻结、何时停手”；
+  - **总账**（`total_bytes`）：可写表 + 已冻结尚未释放的全部表之和，用于守住真实物理内存天花板（mito2 对应 `memory_active` 与 `memory_used`）。
+- 如果只有总账、没有可写账，当后台刷盘滞后、总账仍压在上限之上时，后续每笔小写入都会再次触发挑选，把剩余 region 的可写表全冻成微小碎片。反之，如果只有可写账、没有总账，后台积压的冻结表会悄悄把内存撑爆。
+- 账必须绑在 memtable 自身生命周期上自动平账：写入同时增两本账；冻结时在引擎换表的独占写锁窗口内（此时无并发写落入旧表）通过 CAS 将旧表大小从可写账划出一次；表真正析构（`Drop`）时先兜底划出可写账、再扣减总账；重启从 WAL 恢复出的表一出生即冻结态，只记总账、不记可写账。这样正常刷盘、刷盘失败、WAL 恢复与未关闭直接丢弃都不会泄漏或下溢。
+- 超额后按迟滞双水位工作：总预算为 `L` 时，给正在刷盘的冻结表留一半空间，可写高水位设为 `L / 2`（`L > 0` 时至少 1 字节），低水位停手目标设为 `L / 4`。当 `active >= L / 2`，或 `total >= L && active > L / 4` 时触发挑选，一直压到 `active <= L / 4` 再停。当 `total >= L` 但 `active <= L / 4` 时不再切碎剩余零星可写表（此时瓶颈在后台刷盘）。
+- 远超额度时让写入等待或拒绝（stall / reject，mito2 的 `should_stall` 与 `should_reject_write`）是另一层保护。同步多线程模型下直接阻塞写线程会引入后台 flush 永久停止或慢扫描握表时的卡死风险，留到阶段 1 定下同步/异步边界并切向高延迟对象存储上传时再配套实现（`TODO(STO-39)`）。
+
+### 并发挑选与生命周期边界
+
+- **防惊群与单向锁顺序**：多条写入线程同时触达水位时，先在锁外快速判断，再用 `try_lock` 抢占协调锁，只放一个线程执行挑选，其余直接跳过。遍历已登记的 region 只在短锁内抓取非空候选快照并顺手清理失效弱引用，放开注册表锁后再逐个冻结并通知 flush 池；写入路径也在释放单库内部锁之后才检查全局水位，保证锁方向严格单向。
+- **关闭顺序与交错**：关闭或释放一个库时，最先将其从全局额度候选列表注销并置停止标记，再依次停 compaction 与 flush 登记。即使在注销前刚好有外部线程拿到该库指针，冻结入口只冻结非空可写表且 `close` 随后会刷完冻结列表，不会丢数据或泄漏后台任务。
+- **锁外释放旧表**：flush 提交新状态后，不应在换状态写锁里销毁大跳表（释放节点耗时久会拖慢读写），也不应在删旧 WAL 的磁盘 I/O 期间继续握着旧表；应先释放旧快照、游标和旧表引用（让总账尽快回落），再删除旧 WAL。即便如此，新状态发布与旧表析构之间仍存在极短间隙（且存在慢扫描游标时旧表本来就会更晚释放），这是如实反映内存占用的正常并发语义。
 
 ## 不放进本篇的
 
@@ -289,10 +300,10 @@ compaction 池与 flush 池复用同一套通用调度器（`engine/src/schedule
 
 - engine 里新增共享资源结构，`Db` 打开时接收它；`Store` 建一份分给每个 region；单独使用的 `Db` 是只有一个成员的共享资源，不留两条代码路径。
 - 块缓存整个引擎一个；SST 写出时生成 128 位随机 ID 存进文件（格式升到版本 3），缓存键为 `(文件 ID, 块的偏移)`；这一步只定键的形式，索引与 filter 进缓存留在欠账里。
-- 共享资源是 `engine/src/resources.rs` 的 `SharedResources`，以 `Arc` 传；`LsmStorage::open` 与 `Db::open` 多一个参数 `resources`，`Db::resources()` 取回它。资源的总量在 `SharedOptions`（`block_cache_size`、`flush_workers`、`compaction_workers`），`LsmStorageOptions` 不再有块缓存的容量。
-- `Store` 按 `StoreOptions::shared` 建一份给全部 region；元数据库另建一份、不带缓存。占用由 `SharedResources::block_cache_usage`（`Store::block_cache_usage`）整体报，`Db` 与 `RegionUsage` 不再报块缓存。
+- 共享资源是 `engine/src/resources.rs` 的 `SharedResources`，以 `Arc` 传；`LsmStorage::open` 与 `Db::open` 多一个参数 `resources`，`Db::resources()` 取回它。资源的总量在 `SharedOptions`（`block_cache_size`、`flush_workers`、`compaction_workers`、`memtable_memory_limit`、`memtable_auto_flush_age`），`LsmStorageOptions` 不再有块缓存的容量。
+- `Store` 按 `StoreOptions::shared` 建一份给全部 region；元数据库另建一份、不带缓存且不设全局 memtable 额度。块缓存占用由 `SharedResources::block_cache_usage`（`Store::block_cache_usage`）整体报，memtable 占用由 `SharedResources::memtable_usage`（`Store::memtable_usage`）按两本账整体报，`Db` 与 `RegionUsage` 不再报块缓存。
 - 删掉的文件、关掉的库，它们的块不主动清出，留给淘汰。
-- 基准的两种预算：`split` 是一整份共享缓存（R02 之前是平分成 N 份），`per-region` 是一整份乘以 region 数；memtable 上限在第 4 步之前照旧。
+- 基准的两种预算：`split` 是一整份共享块缓存与一整份全局 memtable 额度（每个 region 仍保持整份单表上限，不再把单表上限静态除以 region 数），`per-region` 是一整份乘以 region 数。
 - SST 版本 3 改为目录式布局：末尾（带 crc32）只记目录块与索引块的位置；目录块是"名字 → 位置"，登记 filter 与属性块，以后的数据块也在这里登记；属性块是"名字 → 值"，ID 是其中一项；名字带 `lsm.` 前缀。
 - ID 是写 SST 时向操作系统要的 16 字节随机数（`getrandom`，失败时返回 I/O 错误），属性名 `lsm.unique_id`；来历另记 `lsm.file_number` 与 `lsm.created_at`（Unix 毫秒）。
 - manifest 的 `VersionEdit.added` 改为每文件一份的 `FileMeta`（编号、ID、文件大小、最小与最大 key，以后再加字段；每一项打开时都与文件核对，对不上返回 `Corruption`、整个库拒绝打开）；`removed` 仍只记编号，删掉一个文件只需要知道是哪一个。ID 与 key 在 JSON 里写成小写十六进制字符串（ID 固定 32 个字符），与数字数组相比体积约一半、和 ID 是同一套写法，也不用加依赖。
@@ -301,12 +312,10 @@ compaction 池与 flush 池复用同一套通用调度器（`engine/src/schedule
 - 通用调度器在 `engine/src/scheduler.rs`。队列持有 `Arc<RegionTaskRegistration>`，worker 出队后释放队列锁，再检查该任务的状态。活跃任务可以重新入队，所以同一个 region 的回调可能被两个 worker 同时进入。调度器负责通知去重，实际 flush 的互斥由引擎的 `flush_lock` 保证。
 - flush 回调捕获 `Weak<LsmStorage>`，由 worker 在获准开工后临时取得强引用，见上文“flush 回调怎样找到自己的引擎”。
 - compaction 回调同样捕获 `Weak<LsmStorage>`，由 flush 提交新 SST、region 打开恢复、合并完成后 `TaskOutcome::Reschedule` 排回队尾、可重试失败退避重试这几处叫醒，不再轮询；每次做一个任务，池子大小就是全引擎的合并并发上限；失败按 `Prepare` / `Manifest` / `Cleanup` 分类，见上文“compaction 池的接入、重排与失败重试”。
-- memtable 全局计数，超额时按大小挑 region 冻结并 flush，降到低水位为止。
+- memtable 全局额度在 `engine/src/write_buffer.rs` 的 `WriteBufferManager`，默认 `memtable_memory_limit = 0`（仅统计不触发全局冻结）。维护 `total_bytes` 与 `active_bytes` 两本账，绑定在 `MemTable` 生命周期上自动平账（`OnceLock<Instant>` 记首写时间、`state` 写锁内 CAS 划出可写账、`Drop` 兜底划可写账并扣总账、WAL 恢复表一出生即标冻结只记总账）。
+- 触发全局挑选时不另起定时轮询线程，由抢到协调锁的写入线程先按从老到新冻掉超过 `memtable_auto_flush_age` 的非空冷表，再按可写大小从大到小冻结并通知刷盘池，压回低水位（`L / 4`）以下停手；单库冻结遇 I/O 错误时打印错误并继续下一个候选。跨 region 挑选不改变单 region 内部从最旧冻结表开始 flush 的顺序，WAL 高水位不变量不受影响。
+- 写入等待 / 拒绝反压（write stall / reject）暂缓，记入 `TODO(STO-39)`，留到阶段 1 切换对象存储底座、定下同步/异步边界时一并实现。
 - SST 的目标大小与 memtable 上限脱钩，是一个固定值；多 region 基准平分资源时它也保持整份。
-
-待定（到对应的步骤再定）：
-
-- memtable 额度要不要加按时间的兜底、要不要做写入等待。
 
 ## 工业对照
 
@@ -316,7 +325,9 @@ compaction 池与 flush 池复用同一套通用调度器（`engine/src/schedule
   - `write_buffer_flush_oldest_first` 默认为真：超额时先 flush 最老的。
 - **GreptimeDB mito2**：
   - `src/mito2/src/flush.rs` 的 `WriteBufferManagerImpl`：`reserve_mem`（写入）、`schedule_free_mem`（冻结，移出可写部分）、`free_mem`（释放）；`should_flush_engine`、`should_stall`、`flush_limit`（总额度的一半）。
+  - `src/mito2/src/memtable.rs` 的 `AllocTracker`：挂在每张 memtable 上，`on_allocation` 递增，`done_allocating` 在写锁内用 CAS 划出可写部分，`Drop` 自动补调并 `free_mem` 归还总账。
   - `src/mito2/src/worker/handle_flush.rs` 的 `flush_regions_on_engine_full`：先 flush 超过 `auto_flush_interval` 没 flush 的，再按 memtable 大小从大到小，直到低于 `flush_limit`。
+  - `src/mito2/src/worker/handle_write.rs` 的 `handle_write_requests`：写前检查 `should_stall` 与 `should_reject_write`，等 `handle_flush_finished` 释放内存后唤醒暂存请求。
   - 文件 ID 是 UUID（`src/store-api/src/storage/file.rs` 的 `FileId`），全局唯一；SST 元数据缓存键为 `(RegionId, FileId)`（`src/mito2/src/cache.rs` 的 `SstMetaKey`）。
   - `src/mito2/src/worker/handle_flush.rs` 的 `handle_flush_finished` 在 flush 完成后调用 `schedule_compaction`，`src/mito2/src/worker/handle_compaction.rs` 的 `handle_compaction_finished` 在单次合并结束后再调度下一次合并。
   - `src/mito2/src/worker.rs` 的 `WorkerGroup::start` 按 region ID 把 region 映射到固定数量的 worker（`region_id_to_index`）；`src/mito2/src/memtable/bulk.rs` 的 `CompactDispatcher` 是 #9932 修过的并发上限。
@@ -334,9 +345,12 @@ compaction 池与 flush 池复用同一套通用调度器（`engine/src/schedule
 - **每个 worker 或每个 region 各有一份并发上限。** 总并发随 worker 数或 region 数涨（#9932）。
 - **全局额度只按大小挑。** 小而冷的 region 永不 flush，WAL 一直删不掉。
 - **刚降到额度以下就停止 flush。** 下一次写入又超，反复触发。
+- **只记总账不拆可写账，或停手条件死盯总账。** 后台刷盘滞后时，总账降不下来，后续写入会把剩余 region 的可写表全冻成碎文件。
+- **在业务路径手动加减额度，不绑进表生命周期。** WAL 恢复、出错丢弃、未 `close` 直接 `drop` 或重复冻结容易漏扣、重复扣导致无符号原子计数回绕。
+- **不区分 `active` 划账的锁窗口。** 在换表写锁外读表大小扣可写账，并发写仍可能落进旧表导致计数漂移。
 
 ## 资料
 
 - TiKV（commit `6cdd89619`）：`src/config/mod.rs`（`CfResources`、`build_shared_rocks_env`、`write_buffer_flush_oldest_first`）。
-- GreptimeDB（`references/greptimedb/`）：`src/mito2/src/flush.rs`、`src/mito2/src/worker/handle_flush.rs`、`src/mito2/src/worker.rs`、`src/mito2/src/memtable/bulk.rs`、`src/mito2/src/cache.rs`、`src/store-api/src/storage/file.rs`。
-- 本项目：`engine/src/resources.rs`（`SharedResources`）、`engine/src/scheduler.rs`（通用调度器）、`engine/src/db.rs`（`RegionFlush` 与 `RegionCompaction`）、`engine/src/table.rs`（`BlockCache`）、`store/src/store.rs`（每个 region 一个 `Db`，共用一份 `SharedResources`）。
+- GreptimeDB（`references/greptimedb/`）：`src/mito2/src/flush.rs`、`src/mito2/src/memtable.rs`、`src/mito2/src/worker/handle_flush.rs`、`src/mito2/src/worker/handle_write.rs`、`src/mito2/src/worker.rs`、`src/mito2/src/memtable/bulk.rs`、`src/mito2/src/cache.rs`、`src/store-api/src/storage/file.rs`。
+- 本项目：`engine/src/resources.rs`（`SharedResources`）、`engine/src/write_buffer.rs`（`WriteBufferManager`）、`engine/src/mem_table.rs`（生命周期平账）、`engine/src/scheduler.rs`（通用调度器）、`engine/src/db.rs`（`RegionFlush`、`RegionCompaction`、`RegionBudget`）、`engine/src/table.rs`（`BlockCache`）、`store/src/store.rs`（每个 region 一个 `Db`，共用一份 `SharedResources`）。

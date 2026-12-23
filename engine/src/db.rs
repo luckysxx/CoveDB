@@ -3,8 +3,9 @@
 
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
@@ -19,6 +20,7 @@ use crate::lsm_storage::{
 use crate::resources::SharedResources;
 use crate::scheduler::{RegionTaskRegistration, Scheduler, TaskOutcome};
 use crate::stats::StatsSnapshot;
+use crate::write_buffer::{ReclaimTarget, RegionBudgetGuard};
 
 /// 后台 flush 首次失败后的重试间隔。
 const FLUSH_RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -32,6 +34,8 @@ pub struct Db {
     flush: RegionFlush,
     /// 自动合并的共享池句柄；策略是 `NoCompaction` 时为 `None`，不触发共享合并池创建。
     compaction: Option<Arc<RegionCompaction>>,
+    /// 在全局 memtable 额度管理器里的登记句柄；关闭或释放时先注销，避免再被挑中冻结。
+    budget: RegionBudget,
 }
 
 impl Db {
@@ -100,11 +104,13 @@ impl Db {
         let flush = RegionFlush::new(&storage, flush_retry_interval, on_flushed, |error| {
             eprintln!("后台 flush 失败：{error}")
         })?;
+        let budget = RegionBudget::register(&storage, &flush);
 
         let db = Self {
             storage,
             flush,
             compaction,
+            budget,
         };
         notify_recovered_flush(&db.storage, || db.notify_flush());
         if let Some(compaction) = &db.compaction {
@@ -131,18 +137,14 @@ impl Db {
     /// 写入一条记录，选项由调用方给：`sync` 为真时返回之前 WAL 已落盘。
     pub fn put_opt(&self, key: &[u8], value: &[u8], options: WriteOptions) -> Result<()> {
         let froze = self.storage.put_opt(key, value, options)?;
-        if froze {
-            self.notify_flush();
-        }
+        self.after_write(froze);
         Ok(())
     }
 
     /// 删除一个 key，选项由调用方给。
     pub fn delete_opt(&self, key: &[u8], options: WriteOptions) -> Result<()> {
         let froze = self.storage.delete_opt(key, options)?;
-        if froze {
-            self.notify_flush();
-        }
+        self.after_write(froze);
         Ok(())
     }
 
@@ -159,9 +161,7 @@ impl Db {
         options: WriteOptions,
     ) -> Result<()> {
         let froze = self.storage.write_batch_opt(batch, options)?;
-        if froze {
-            self.notify_flush();
-        }
+        self.after_write(froze);
         Ok(())
     }
 
@@ -242,7 +242,9 @@ impl Db {
     /// 等它把手上这个任务做完。写文件失败时返回错误，没写成的数据仍然留在内存里、
     /// 照常读得到；可以再调用一次重试。调用成功之后不应再写入。
     pub fn close(&self) -> Result<()> {
-        // 先停 compaction：下面的 flush 会产生新的 L0 文件，不再为它们开始新的合并；
+        // 先退出全局 memtable 额度挑选：关闭期间不再由其他 region 的写入触发本库冻结。
+        self.budget.stop();
+        // 再停 compaction：下面的 flush 会产生新的 L0 文件，不再为它们开始新的合并；
         // 正在收尾的后台 flush 即使再调用 compaction.notify() 也会被停止标记挡住。
         if let Some(compaction) = &self.compaction {
             compaction.stop_and_wait();
@@ -252,6 +254,14 @@ impl Db {
         // 可写的那张表里也有数据，冻结之后才能 flush。
         self.storage.freeze_memtable()?;
         self.storage.flush_all_imm_memtables()
+    }
+
+    /// 写入完成并放开引擎内部锁后调用：本库冻结则通知刷盘，并检查全局 memtable 额度。
+    fn after_write(&self, froze: bool) {
+        if froze {
+            self.notify_flush();
+        }
+        self.storage.resources().reclaim_memtable_if_needed();
     }
 
     /// 有冻结表待写时，把本 region 的登记提交给共享 flush 池。
@@ -269,10 +279,81 @@ impl Drop for Db {
     /// 这里不做 flush：flush 会失败，而 `drop` 没有办法把错误交给调用方。
     /// 要保住数据，得在释放之前调用 `close`。
     fn drop(&mut self) {
+        self.budget.stop();
         if let Some(compaction) = &self.compaction {
             compaction.stop_and_wait();
         }
         self.flush.stop_and_wait();
+    }
+}
+
+/// 一个 region 在全局 memtable 额度里的登记句柄。
+struct RegionBudget {
+    target: Arc<DbReclaimTarget>,
+    guard: RegionBudgetGuard,
+}
+
+impl RegionBudget {
+    fn register(storage: &Arc<LsmStorage>, flush: &RegionFlush) -> Self {
+        let target = Arc::new(DbReclaimTarget {
+            storage: Arc::downgrade(storage),
+            flush_pool: Arc::clone(&flush.pool),
+            flush_registration: Arc::downgrade(&flush.registration),
+            stopped: AtomicBool::new(false),
+        });
+        let weak: Weak<dyn ReclaimTarget> = Arc::downgrade(&target) as Weak<dyn ReclaimTarget>;
+        let guard = storage.resources().write_buffer().register(weak);
+        Self { target, guard }
+    }
+
+    fn stop(&self) {
+        self.target.stopped.store(true, Ordering::Release);
+        self.guard.unregister();
+    }
+}
+
+/// 供全局 memtable 额度协调器操作的弱引用目标，不延长 `Db` 与 `LsmStorage` 的寿命。
+struct DbReclaimTarget {
+    storage: Weak<LsmStorage>,
+    flush_pool: Arc<Scheduler>,
+    flush_registration: Weak<RegionTaskRegistration>,
+    stopped: AtomicBool,
+}
+
+impl ReclaimTarget for DbReclaimTarget {
+    fn active_memtable_bytes(&self) -> usize {
+        if self.stopped.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.storage
+            .upgrade()
+            .map_or(0, |storage| storage.active_memtable_info().0)
+    }
+
+    fn active_memtable_first_write_at(&self) -> Option<Instant> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        self.storage
+            .upgrade()
+            .and_then(|storage| storage.active_memtable_info().1)
+    }
+
+    fn freeze_and_notify(&self) -> Result<bool> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let Some(storage) = self.storage.upgrade() else {
+            return Ok(false);
+        };
+        let Some(registration) = self.flush_registration.upgrade() else {
+            return Ok(false);
+        };
+        let froze = storage.freeze_if_nonempty()?;
+        if froze {
+            self.flush_pool.submit(&registration);
+        }
+        Ok(froze)
     }
 }
 
@@ -1614,6 +1695,260 @@ mod tests {
                 .count();
             assert_eq!(wal_count, 1);
             db.close().unwrap();
+        });
+    }
+
+    // 多个 Db 共用全局 memtable 额度时，单表上限极大也不阻挡全局挑选：优先冻结最大的库并在后台落盘，
+    // 压到低水位后不误冻较小的库；全部关闭后两本账归零。
+    #[test]
+    fn global_memtable_budget_freezes_largest_region_and_flushes_in_background() {
+        use crate::resources::{MemtableUsage, SharedOptions};
+
+        run_with_deadline("全局额度挑选最大 region 并落盘", || {
+            let resources = Arc::new(SharedResources::new(SharedOptions {
+                memtable_memory_limit: 1000,
+                ..SharedOptions::default()
+            }));
+            let dir_a = tempfile::tempdir().unwrap();
+            let dir_b = tempfile::tempdir().unwrap();
+            let dir_c = tempfile::tempdir().unwrap();
+            let open = |dir: &Path| {
+                Db::open_with_intervals(
+                    dir,
+                    options_with_limit(usize::MAX),
+                    Arc::clone(&resources),
+                    NEVER,
+                    NEVER,
+                )
+                .unwrap()
+            };
+            let db_a = open(dir_a.path());
+            let db_b = open(dir_b.path());
+            let db_c = open(dir_c.path());
+
+            // A 写 300 字节、B 写 150 字节（合计 450 < 高水位 500，不触发）；
+            // 再往 C 写 100 字节（合计 550 >= 500），触发全局挑选：
+            // 冻掉最大的 A(300) 后剩余可写 250 <= 低水位 250，立刻停手保留 B 与 C。
+            let payload_a = vec![b'a'; 295];
+            let payload_b = vec![b'b'; 145];
+            let payload_c = vec![b'c'; 95];
+            db_a.put(b"key_a", &payload_a).unwrap();
+            db_b.put(b"key_b", &payload_b).unwrap();
+            assert_eq!(resources.memtable_usage().active_bytes, 450);
+
+            db_c.put(b"key_c", &payload_c).unwrap();
+
+            assert!(
+                wait_until(|| {
+                    db_a.l0_sstable_count() == 1
+                        && db_a.imm_memtable_count() == 0
+                        && resources.memtable_usage()
+                            == MemtableUsage {
+                                total_bytes: 250,
+                                active_bytes: 250,
+                            }
+                }),
+                "最大的 region A 应被全局额度冻结并由后台 flush 写成 SST 且释放总账"
+            );
+            assert_eq!(db_b.l0_sstable_count(), 0);
+            assert_eq!(db_b.imm_memtable_count(), 0);
+            assert_eq!(db_c.l0_sstable_count(), 0);
+            assert_eq!(db_c.imm_memtable_count(), 0);
+            assert_eq!(db_a.get(b"key_a").unwrap(), Some(Bytes::from(payload_a)));
+
+            db_a.close().unwrap();
+            db_b.close().unwrap();
+            db_c.close().unwrap();
+            assert_eq!(resources.memtable_usage(), MemtableUsage::default());
+        });
+    }
+
+    // 启用年龄兜底后，小而老的冷 region 在触发全局挑选时优先被冻结并落盘。
+    #[test]
+    fn global_memtable_budget_flushes_aged_cold_region_first() {
+        use crate::resources::{MemtableUsage, SharedOptions};
+
+        run_with_deadline("全局额度年龄兜底清理冷 region", || {
+            let age = Duration::from_millis(20);
+            let resources = Arc::new(SharedResources::new(SharedOptions {
+                memtable_memory_limit: 1000,
+                memtable_auto_flush_age: Some(age),
+                ..SharedOptions::default()
+            }));
+            let dir_cold = tempfile::tempdir().unwrap();
+            let dir_hot = tempfile::tempdir().unwrap();
+            let open = |dir: &Path| {
+                Db::open_with_intervals(
+                    dir,
+                    options_with_limit(usize::MAX),
+                    Arc::clone(&resources),
+                    NEVER,
+                    NEVER,
+                )
+                .unwrap()
+            };
+            let cold = open(dir_cold.path());
+            let hot = open(dir_hot.path());
+
+            cold.put(b"cold", b"small").unwrap();
+            let cold_first = cold
+                .storage
+                .active_memtable_info()
+                .1
+                .expect("写入后应记录首写时间");
+            assert!(wait_until(
+                || cold_first.elapsed() >= age + Duration::from_millis(5)
+            ));
+
+            // 热 region 写入触发高水位 500：超龄的 cold 虽然只有 9 字节，也应优先被冻结刷盘。
+            let hot_val = vec![b'h'; 500];
+            hot.put(b"hot", &hot_val).unwrap();
+
+            assert!(
+                wait_until(|| cold.l0_sstable_count() == 1 && cold.imm_memtable_count() == 0),
+                "超龄冷 region 应被全局额度优先冻结并落盘"
+            );
+            assert!(
+                wait_until(|| hot.l0_sstable_count() == 1 && hot.imm_memtable_count() == 0),
+                "热 region 超过低水位也应一并冻结并落盘"
+            );
+            assert_eq!(
+                cold.get(b"cold").unwrap(),
+                Some(Bytes::from_static(b"small"))
+            );
+            cold.close().unwrap();
+            hot.close().unwrap();
+            assert_eq!(resources.memtable_usage(), MemtableUsage::default());
+        });
+    }
+
+    // WAL 写入不关闭直接 drop 时原共享资源计数归零；重开恢复出的表只记总账，后台刷完后归零。
+    #[test]
+    fn global_memtable_accounting_recovers_wal_and_clears_after_flush_or_drop() {
+        use crate::resources::{MemtableUsage, SharedOptions};
+
+        run_with_deadline("WAL 重开与 drop 的全局平账", || {
+            let dir = tempfile::tempdir().unwrap();
+            let options = LsmStorageOptions {
+                enable_wal: true,
+                ..options_with_limit(usize::MAX)
+            };
+
+            let first_resources = Arc::new(SharedResources::new(SharedOptions::default()));
+            {
+                let db = Db::open_with_intervals(
+                    dir.path(),
+                    options.clone(),
+                    Arc::clone(&first_resources),
+                    NEVER,
+                    NEVER,
+                )
+                .unwrap();
+                db.put(b"k1", b"val1").unwrap();
+                db.put(b"k2", b"val2").unwrap();
+                assert_eq!(
+                    first_resources.memtable_usage(),
+                    MemtableUsage {
+                        total_bytes: 12,
+                        active_bytes: 12,
+                    }
+                );
+                // 故意不调用 close 直接 drop。
+            }
+            assert_eq!(
+                first_resources.memtable_usage(),
+                MemtableUsage::default(),
+                "直接 drop 后两本账应自动归零"
+            );
+
+            let second_resources = Arc::new(SharedResources::new(SharedOptions::default()));
+            let db = Db::open_with_intervals(
+                dir.path(),
+                options,
+                Arc::clone(&second_resources),
+                NEVER,
+                NEVER,
+            )
+            .unwrap();
+            // 恢复出的表是冻结态，不应计入 active_bytes。
+            assert_eq!(second_resources.memtable_usage().active_bytes, 0);
+            assert!(
+                wait_until(|| db.imm_memtable_count() == 0 && db.l0_sstable_count() == 1),
+                "重放出的冻结表应由后台刷成 SST"
+            );
+            assert!(
+                wait_until(|| second_resources.memtable_usage() == MemtableUsage::default()),
+                "刷盘释放旧表后总账应归零"
+            );
+            assert_eq!(db.get(b"k1").unwrap(), Some(Bytes::from_static(b"val1")));
+            assert_eq!(db.get(b"k2").unwrap(), Some(Bytes::from_static(b"val2")));
+            db.close().unwrap();
+        });
+    }
+
+    // 多个 region 在较小的全局额度下并发写入：无死锁、数据完整、刷盘关闭后两本账精确归零。
+    #[test]
+    fn concurrent_multi_region_writes_under_global_budget_keep_accounting_exact() {
+        use std::num::NonZeroUsize;
+
+        use crate::resources::{MemtableUsage, SharedOptions};
+
+        run_with_deadline("多 region 并发写全局额度压测", || {
+            let resources = Arc::new(SharedResources::new(SharedOptions {
+                flush_workers: NonZeroUsize::new(2).unwrap(),
+                memtable_memory_limit: 512,
+                ..SharedOptions::default()
+            }));
+            let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+            let dbs: Vec<Arc<Db>> = dirs
+                .iter()
+                .map(|dir| {
+                    Arc::new(
+                        Db::open_with_intervals(
+                            dir.path(),
+                            options_with_limit(usize::MAX),
+                            Arc::clone(&resources),
+                            NEVER,
+                            NEVER,
+                        )
+                        .unwrap(),
+                    )
+                })
+                .collect();
+
+            let handles: Vec<_> = dbs
+                .iter()
+                .enumerate()
+                .map(|(region, db)| {
+                    let db = Arc::clone(db);
+                    thread::spawn(move || {
+                        for i in 0..80 {
+                            let key = format!("r{region}-k{i:03}");
+                            let val = format!("value-{region}-{i:03}");
+                            db.put(key.as_bytes(), val.as_bytes()).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+
+            for (region, db) in dbs.iter().enumerate() {
+                for i in 0..80 {
+                    let key = format!("r{region}-k{i:03}");
+                    let val = format!("value-{region}-{i:03}");
+                    assert_eq!(db.get(key.as_bytes()).unwrap(), Some(Bytes::from(val)));
+                }
+            }
+            for db in &dbs {
+                db.close().unwrap();
+            }
+            assert_eq!(
+                resources.memtable_usage(),
+                MemtableUsage::default(),
+                "并发写与关闭结束后全局两本账必须精确归零"
+            );
         });
     }
 }

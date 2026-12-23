@@ -92,7 +92,7 @@ cargo run --release -p lsm-bench -- --target engine --compaction leveled --wal o
 
 | 目录 | crate | 作用 | 读代码的入口 |
 | --- | --- | --- | --- |
-| [engine](engine) | `lsm` | 引擎 | [db.rs](engine/src/db.rs)（对外的句柄与后台线程）、[lsm_storage.rs](engine/src/lsm_storage.rs)（状态、读写、flush、打开与恢复）、[lsm_storage/compact.rs](engine/src/lsm_storage/compact.rs)（合并的执行）、[compaction/](engine/src/compaction)（三种策略）、[mem_table.rs](engine/src/mem_table.rs)、[wal.rs](engine/src/wal.rs)、[manifest.rs](engine/src/manifest.rs)、[table.rs](engine/src/table.rs)、[block.rs](engine/src/block.rs)、[iterators/](engine/src/iterators)、[stats.rs](engine/src/stats.rs) |
+| [engine](engine) | `lsm` | 引擎 | [db.rs](engine/src/db.rs)（对外的句柄与任务登记）、[lsm_storage.rs](engine/src/lsm_storage.rs)（状态、读写、flush、打开与恢复）、[lsm_storage/compact.rs](engine/src/lsm_storage/compact.rs)（合并的执行）、[resources.rs](engine/src/resources.rs)（共享资源）、[scheduler.rs](engine/src/scheduler.rs)（共享后台调度池）、[write_buffer.rs](engine/src/write_buffer.rs)（memtable 全局额度）、[compaction/](engine/src/compaction)（三种策略）、[mem_table.rs](engine/src/mem_table.rs)、[wal.rs](engine/src/wal.rs)、[manifest.rs](engine/src/manifest.rs)、[table.rs](engine/src/table.rs)、[block.rs](engine/src/block.rs)、[iterators/](engine/src/iterators)、[stats.rs](engine/src/stats.rs) |
 | [store](store) | `lsm-store` | 多 region：每个 region 一个引擎，元数据库、region 表、带检查的读写与分批扫描（服务端），路由层与跨 region 扫描器（客户端） | [store.rs](store/src/store.rs)（`Store` 与 `Region`）、[router.rs](store/src/router.rs)（缓存、重试、写批次分组、`Scanner`）、[table.rs](store/src/table.rs)、[meta.rs](store/src/meta.rs)、[region.rs](store/src/region.rs)、[error.rs](store/src/error.rs)、[range.rs](store/src/range.rs) |
 | [bench](bench) | `lsm-bench` | 基准驱动：固定负载、吞吐、延迟分位数、三种放大 | [main.rs](bench/src/main.rs)、[workload.rs](bench/src/workload.rs)、[runner.rs](bench/src/runner.rs)、[target.rs](bench/src/target.rs) |
 | [cli](cli) | `lsm-cli` | 交互式命令行程序 | [main.rs](cli/src/main.rs)、[command.rs](cli/src/command.rs)、[execute.rs](cli/src/execute.rs) |
@@ -135,7 +135,7 @@ cargo run --release -p lsm-bench -- --target engine --compaction leveled --wal o
 
 **多 region**
 
-- 块缓存（R02 第 1b 步）、flush 池（第 2b 步）与 compaction 池（第 3 步，固定大小的共享池，事件唤醒、单步轮转、失败按位置退避重试或停止）已由全部 region 共用；memtable 总额度仍按 region 分配。
+- 块缓存（R02 第 1b 步）、flush 池（第 2b 步）、compaction 池（第 3 步，固定大小的共享池，事件唤醒、单步轮转、失败按位置退避重试或停止）与 memtable 全局额度（第 4 步，两本账生命周期平账、双水位迟滞、超龄冷表兜底 + 按大小从大到小冻结，元数据库独立隔离）已全部由数据 region 共用。
 - 还不能分裂：region 只在建库时按切分点切出（手动、只改元数据的分裂放在多节点阶段，依赖对象存储上的文件 GC；不做合并）。
 - 跨 region 的写批次拆开写，组与组之间不原子；跨 region 的扫描不是一致快照。两者都要等事务层。
 - 路由层与 `Store` 在同一个进程里，重试是固定次数、不退避；`lsm-cli` 还只用单个引擎。

@@ -77,7 +77,7 @@ use lsm::db::Db;
 use lsm::error::{Error as EngineError, Result as EngineResult};
 use lsm::iterators::StorageIterator;
 use lsm::lsm_storage::{LsmStorageOptions, WriteBatchRecord, WriteOptions};
-use lsm::resources::{SharedOptions, SharedResources};
+use lsm::resources::{MemtableUsage, SharedOptions, SharedResources};
 use lsm::stats::StatsSnapshot;
 
 use crate::error::{Error, Result};
@@ -434,6 +434,12 @@ impl Store {
     /// [`SharedResources::block_cache_usage`]。元数据库不用它，不算在内。
     pub fn block_cache_usage(&self) -> (u64, u64) {
         self.resources.block_cache_usage()
+    }
+
+    /// 全部 region 合计的 memtable 内存占用（总字节与可写字节），见
+    /// [`SharedResources::memtable_usage`]。元数据库不用它，不算在内。
+    pub fn memtable_usage(&self) -> MemtableUsage {
+        self.resources.memtable_usage()
     }
 
     /// 带检查地读一个 key：按 `ctx.region_id` 找到 region，再交给 [`Region::get`]。
@@ -1365,6 +1371,49 @@ mod tests {
             .map(|usage| usage.stats.blocks_read)
             .sum();
         assert_eq!(blocks_read, 2, "第二遍应当命中缓存");
+    }
+
+    // 全部 region 共用一份 memtable 全局额度：写入集中在热点 region 时只冻结热点并落盘，
+    // 冷 region 保持不动，且元数据库的写入不计入该额度。
+    #[test]
+    fn regions_share_global_memtable_budget_isolated_from_meta_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = test_options(&[b"m"]);
+        options.region_options.memtable_size_limit = usize::MAX;
+        options.shared = SharedOptions {
+            memtable_memory_limit: 1000,
+            ..SharedOptions::default()
+        };
+        let store = Store::open(dir.path(), options).unwrap();
+        // 元数据库打开并写入初始 region 记录，但使用的是独立共享资源，不应占数据 region 额度。
+        assert_eq!(store.memtable_usage(), MemtableUsage::default());
+
+        // 冷 region 2 写入少量数据，热点 region 1 写入推过全局高水位 500。
+        store.put(&ctx(2, 1), b"z", &[b'2'; 99]).unwrap();
+        store.put(&ctx(1, 1), b"a", &[b'1'; 499]).unwrap();
+
+        let expected_after_flush = MemtableUsage {
+            total_bytes: 100,
+            active_bytes: 100,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let usages = store.region_usages();
+            if usages[0].l0_ssts == 1
+                && usages[0].imm_memtables == 0
+                && store.memtable_usage() == expected_after_flush
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let usages = store.region_usages();
+        assert_eq!(usages[0].l0_ssts, 1, "热点 region 应被全局额度冻结并刷盘");
+        assert_eq!(usages[1].l0_ssts, 0, "冷 region 不应被误冻");
+        assert_eq!(store.memtable_usage(), expected_after_flush);
+
+        store.close().unwrap();
+        assert_eq!(store.memtable_usage(), MemtableUsage::default());
     }
 
     // ---- 写批次 ----

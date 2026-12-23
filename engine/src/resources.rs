@@ -14,10 +14,13 @@
 //! 共享资源用 `Arc` 传：每个库拿一份指针，最后一个持有者放手时资源才释放。
 
 use std::num::NonZeroUsize;
-use std::sync::Arc;
-use {crate::scheduler::Scheduler, std::sync::Mutex};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use crate::scheduler::Scheduler;
 use crate::table::{BlockCache, new_block_cache};
+pub use crate::write_buffer::MemtableUsage;
+use crate::write_buffer::WriteBufferManager;
 
 /// 共享资源的配置：资源的总量，不论有几个库在用。
 ///
@@ -32,6 +35,12 @@ pub struct SharedOptions {
     /// 共享 compaction 池的 worker 数，所有 region 合计，默认一个。
     /// 池子大小即全引擎的合并并发上限。
     pub compaction_workers: NonZeroUsize,
+    /// 全部 region 的 memtable 内存总额度，字节。为 0 时不设全局上限，
+    /// 仅按各 region 自己的 `memtable_size_limit` 冻结。
+    pub memtable_memory_limit: usize,
+    /// 冷表年龄兜底阈值：触发全局 memtable 冻结时，距首次写入超过此时长的非空可写表
+    /// 优先被冻结，防止冷 region 的 WAL 长期无法清理。`None` 表示不启用年龄兜底。
+    pub memtable_auto_flush_age: Option<Duration>,
 }
 
 impl Default for SharedOptions {
@@ -40,6 +49,8 @@ impl Default for SharedOptions {
             block_cache_size: 0,
             flush_workers: NonZeroUsize::MIN,
             compaction_workers: NonZeroUsize::MIN,
+            memtable_memory_limit: 0,
+            memtable_auto_flush_age: None,
         }
     }
 }
@@ -56,6 +67,7 @@ pub struct SharedResources {
     flush_workers: NonZeroUsize,
     compaction_pool: Mutex<Option<Arc<Scheduler>>>,
     compaction_workers: NonZeroUsize,
+    write_buffer: Arc<WriteBufferManager>,
 }
 
 impl SharedResources {
@@ -68,6 +80,10 @@ impl SharedResources {
             flush_workers: options.flush_workers,
             compaction_pool: Mutex::default(),
             compaction_workers: options.compaction_workers,
+            write_buffer: Arc::new(WriteBufferManager::new(
+                options.memtable_memory_limit,
+                options.memtable_auto_flush_age,
+            )),
         }
     }
 
@@ -100,6 +116,21 @@ impl SharedResources {
         };
         block_cache.run_pending_tasks();
         (block_cache.entry_count(), block_cache.weighted_size())
+    }
+
+    /// 全部库合在一起的 memtable 内存占用（总字节与可写字节）。
+    pub fn memtable_usage(&self) -> MemtableUsage {
+        self.write_buffer.usage()
+    }
+
+    /// 跨 region 的 memtable 额度管理器。
+    pub(crate) fn write_buffer(&self) -> &Arc<WriteBufferManager> {
+        &self.write_buffer
+    }
+
+    /// 若全局 memtable 达到高水位，挑选一批 region 冻结并通知刷盘池。
+    pub(crate) fn reclaim_memtable_if_needed(&self) {
+        self.write_buffer.reclaim_if_needed();
     }
 
     #[cfg(test)]
@@ -193,5 +224,20 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.policy().max_capacity(), Some(1 << 20));
         assert_eq!(resources.block_cache_usage(), (0, 0));
+    }
+
+    // 默认不设全局 memtable 额度，初始占用为 0；配置额度后原样传入管理器。
+    #[test]
+    fn memtable_budget_defaults_to_unlimited_and_tracks_configured_limit() {
+        let defaults = SharedResources::new(SharedOptions::default());
+        assert_eq!(defaults.write_buffer().limit(), 0);
+        assert_eq!(defaults.memtable_usage(), MemtableUsage::default());
+
+        let limited = SharedResources::new(SharedOptions {
+            memtable_memory_limit: 4 << 20,
+            ..SharedOptions::default()
+        });
+        assert_eq!(limited.write_buffer().limit(), 4 << 20);
+        assert_eq!(limited.memtable_usage(), MemtableUsage::default());
     }
 }
