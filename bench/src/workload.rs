@@ -127,6 +127,9 @@ pub enum Workload {
     /// `num` 次点查，key 按热点集合挑：编号最小的一段 key 是热点，大部分请求落在
     /// 这一段里，见 [`HotSpot`]。热点连续，所以按 key 切分的 region 里只有前几个是热的。
     ReadHot,
+    /// `num` 次写入，key 按热点集合挑：大部分写入落在编号最小的一段 key 里，
+    /// 集中压向少数热点 region，用来对比静态平分 memtable 与全局额度的写放大差异。
+    WriteHot,
     /// 什么也不做，主线程等 `--idle-secs` 秒。用来看没有请求时后台线程花多少 CPU、
     /// 有多少个线程。没有操作，吞吐与延迟不适用。
     Idle,
@@ -134,7 +137,7 @@ pub enum Workload {
 
 impl Workload {
     /// 全部负载，命令行上的名字从这里查。
-    pub const ALL: [Workload; 9] = [
+    pub const ALL: [Workload; 10] = [
         Workload::FillSeq,
         Workload::FillRandom,
         Workload::Overwrite,
@@ -143,6 +146,7 @@ impl Workload {
         Workload::SeekRandom,
         Workload::Compact,
         Workload::ReadHot,
+        Workload::WriteHot,
         Workload::Idle,
     ];
 
@@ -168,6 +172,7 @@ impl Workload {
             Workload::SeekRandom => "seekrandom",
             Workload::Compact => "compact",
             Workload::ReadHot => "readhot",
+            Workload::WriteHot => "writehot",
             Workload::Idle => "idle",
         }
     }
@@ -190,6 +195,7 @@ impl Workload {
             Workload::Compact => 7,
             Workload::ReadHot => 8,
             Workload::Idle => 9,
+            Workload::WriteHot => 10,
         }
     }
 }
@@ -397,8 +403,9 @@ mod tests {
         }
         assert!(!Workload::DEFAULT.contains(&Workload::FillSeq));
         assert!(!Workload::DEFAULT.contains(&Workload::Compact));
-        assert_eq!(Workload::DEFAULT.len() + 4, Workload::ALL.len());
+        assert_eq!(Workload::DEFAULT.len() + 5, Workload::ALL.len());
         assert!(!Workload::DEFAULT.contains(&Workload::ReadHot));
+        assert!(!Workload::DEFAULT.contains(&Workload::WriteHot));
         assert!(!Workload::DEFAULT.contains(&Workload::Idle));
     }
 

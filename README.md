@@ -120,6 +120,7 @@ cargo run --release -p lsm-bench -- --target engine --compaction leveled --wal o
 - manifest 在每次状态变化时做一次 `F_FULLFSYNC`（约 3 毫秒），写入的最大延迟因此从几十微秒变成几毫秒。
 - 开 WAL 不同步时，单线程写入慢五到七倍；每次都同步时每秒只有几百次。group commit 让 16 个线程的同步写入快约 8 倍。把 100 条写入攒成一批再同步，比逐条同步快 93 倍。
 - 校验和让读慢 5～12%，文件大约 0.1%。
+- 多 region 共享资源前后对比（1～64 个 region，`split` 预算，见 [2026-12-24-r02-after.md](bench/results/2026-12-24-r02-after.md)）：共享块缓存让 4～64 region 的热点读吞吐提高 80%～93%、读盘从 0.70～0.77 块降回 0.27～0.30 块；共享 flush 与 compaction 池把 64 region 的进程线程数从 131 降到恒定 5、空闲 CPU 从 142.6 ms 降到接近 0；全局 memtable 额度让 16 region 热点写入的写放大从 1.83 降到 1.03（磁盘写入减少 44%）。
 
 所有数字都是在一台 Apple M5 笔记本（内置 SSD、APFS）上测的，只适合在同一台机器上前后比较。
 
@@ -159,8 +160,8 @@ cargo run --release -p lsm-bench -- --target engine --compaction leveled --wal o
 
 项目的终点是一个以对象存储为底的最小分布式 HTAP 数据库：数据的权威副本在兼容 S3 的对象存储，本地只做缓存与低延迟写入层；列存由同一份数据派生。阶段依次是：
 
-0. 多 region 与共享资源（进行中）
-1. 对象存储底座
+0. 多 region 与共享资源（已完成）
+1. 对象存储底座（下一步）
 2. 单机事务（MVCC 与跨 region 的 Percolator；上面的半批可见、覆盖写读到旧值、写锁竞争随之解决）
 3. SQL（PostgreSQL 协议）
 4. 列存与 HTAP

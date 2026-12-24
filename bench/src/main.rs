@@ -55,10 +55,12 @@ const USAGE: &str = "\
   --budget MODE      被测对象为 store 时，memtable 全局额度与块缓存给多少：
                      per-region（总量随 region 数涨：全局 memtable 额度与块缓存均为一整份乘以 region 数）、
                      split（总量与单个引擎相同：全局 memtable 额度与块缓存均为一整份，
-                     热点 region 可共享冷 region 闲置额度）（默认 per-region）
-  --hot-key-percent N  readhot 负载里热点占全部 key 的百分之几，热点是编号最小的一段 key
+                     热点 region 可共享冷 region 闲置额度）、
+                     split-static（对照项：块缓存共享一整份，memtable 单表上限按 region 数静态平分）
+                     （默认 per-region）
+  --hot-key-percent N  readhot/writehot 负载里热点占全部 key 的百分之几，热点是编号最小的一段 key
                      （1 到 100，默认 10）
-  --hot-op-percent N   readhot 负载里落在热点上的请求占百分之几（0 到 100，默认 90）
+  --hot-op-percent N   readhot/writehot 负载里落在热点上的请求占百分之几（0 到 100，默认 90）
   --idle-secs N      idle 负载等几秒（至少 1，默认 10）
   --csv PATH         除了打印 Markdown，再把结果追加到这个 CSV 文件：每段负载一行，
                      参数与指标并排；文件不存在时先写表头，表头与这一版不同时报错（默认不写）
@@ -67,8 +69,8 @@ const USAGE: &str = "\
 
 负载：fillseq（按顺序写）、fillrandom、overwrite、readrandom、readmissing、seekrandom（范围扫描）、
 compact（把磁盘上的全部 SST 合并成一层，只做一次；不在默认列表里）、
-readhot（点查集中在编号最小的一段 key 上）、idle（什么也不做，看后台线程的开销）；
-后两种是为多 region 的对比加的，也不在默认列表里。
+readhot（点查集中在编号最小的一段 key 上）、writehot（写入集中在编号最小的一段 key 上）、
+idle（什么也不做，看后台线程的开销）；后三种是为多 region 的对比加的，也不在默认列表里。
 每段负载计时结束后，等引擎把冻结的表全部写成文件、后台合并做完，再开始下一段；
 等待的时间单独列出，不计入吞吐。
 被测对象：btreemap（互斥锁加 BTreeMap）、memtable（引擎的单张 memtable）、engine（引擎层）、

@@ -354,3 +354,4 @@ compaction 池与 flush 池复用同一套通用调度器（`engine/src/schedule
 - TiKV（commit `6cdd89619`）：`src/config/mod.rs`（`CfResources`、`build_shared_rocks_env`、`write_buffer_flush_oldest_first`）。
 - GreptimeDB（`references/greptimedb/`）：`src/mito2/src/flush.rs`、`src/mito2/src/memtable.rs`、`src/mito2/src/worker/handle_flush.rs`、`src/mito2/src/worker/handle_write.rs`、`src/mito2/src/worker.rs`、`src/mito2/src/memtable/bulk.rs`、`src/mito2/src/cache.rs`、`src/store-api/src/storage/file.rs`。
 - 本项目：`engine/src/resources.rs`（`SharedResources`）、`engine/src/write_buffer.rs`（`WriteBufferManager`）、`engine/src/mem_table.rs`（生命周期平账）、`engine/src/scheduler.rs`（通用调度器）、`engine/src/db.rs`（`RegionFlush`、`RegionCompaction`、`RegionBudget`）、`engine/src/table.rs`（`BlockCache`）、`store/src/store.rs`（每个 region 一个 `Db`，共用一份 `SharedResources`）。
+- 基准对比：[R02 之前](../bench/results/2026-11-28-r02-before.md) 与 [R02 之后（含 SVG 对比图与热点写入对照）](../bench/results/2026-12-24-r02-after.md)。

@@ -324,6 +324,23 @@ fn run_thread(
                 }
             }
         }
+        Workload::WriteHot => {
+            if batch_size == 1 {
+                for _ in 0..plan.ops {
+                    let index = hot_spot.pick(&mut rng);
+                    let key = existing_key(index);
+                    let op_started = Instant::now();
+                    target.put(&key, value);
+                    record(&mut latency_nanos, op_started.elapsed());
+                    user_bytes += (KEY_SIZE + value.len()) as u64;
+                }
+            } else {
+                let indexes: Vec<u64> = (0..plan.ops).map(|_| hot_spot.pick(&mut rng)).collect();
+                for batch in indexes.chunks(batch_size) {
+                    user_bytes += put_batch_timed(target, batch, value, &mut latency_nanos);
+                }
+            }
+        }
         Workload::ReadRandom => {
             for _ in 0..plan.ops {
                 let index = rng.below(key_count);
@@ -725,5 +742,38 @@ mod tests {
         assert_eq!(result.user_bytes, 1000 * (16 + 100));
         assert_eq!(result.latency_nanos.len(), 100);
         assert_eq!(target.scan(&existing_key(0), usize::MAX), 1000);
+    }
+
+    // writehot 写入 num 次，把大多数写入集中在热点 key 段里。
+    #[test]
+    fn write_hot_concentrates_writes_on_hot_keys() {
+        let target = BTreeMapTarget::new();
+        let config = Config {
+            num: 2000,
+            hot_key_percent: 10,
+            hot_op_percent: 100,
+            ..small_config()
+        };
+
+        let result = run_workload(&target, Workload::WriteHot, &config);
+
+        assert_eq!(result.ops, 2000);
+        assert_eq!(result.found, 0);
+        assert_eq!(
+            result.user_bytes,
+            2000 * (KEY_SIZE + config.value_size) as u64
+        );
+        // 热点只涵盖前 10%（0..200）的 key，热点之外（200..2000）不应被写入。
+        let hot_written = (0..200)
+            .filter(|&i| target.get(&existing_key(i)).is_some())
+            .count();
+        let cold_written = (200..2000)
+            .filter(|&i| target.get(&existing_key(i)).is_some())
+            .count();
+        assert!(
+            hot_written > 150,
+            "热点区间应被密集写入，实际 {hot_written}"
+        );
+        assert_eq!(cold_written, 0, "100% 热点写入不应落入冷区");
     }
 }

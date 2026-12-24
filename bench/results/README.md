@@ -61,3 +61,4 @@ done
 | [2026-11-28-r02-before.md](2026-11-28-r02-before.md) | R02 之前（共享资源之前）的多 region 对照，另有 [CSV](2026-11-28-r02-before.csv)：平分块缓存时热点读慢约三成五、读盘从 0.24 块升到 0.70～0.77 块；线程数是 region 数的两倍加 3，空闲 CPU 随之线性增长，64 个 region 时约占一个核的 3%；均匀写入下平分 memtable 的写放大不变 |
 | [真实 flush 回调接入前](2026-12-08-flush-callback-before.md) 与 [参考实现](2026-12-08-flush-callback-after.md) | 4 个 region 的写入与空闲冒烟，两侧均为每库一个 flush 线程 |
 | [共享 flush 池接线前](2026-12-08-r02-shared-flush-before.md) 与 [参考实现](2026-12-08-r02-shared-flush-after.md) | 4 个数据 region，空闲段进程线程数 11 → 8 |
+| [2026-12-24-r02-after.md](2026-12-24-r02-after.md) | R02 之后（块缓存、flush/compaction 池与 memtable 全局额度全部共享）的完整前后对比，含 3 张 SVG 图与 [主对比 CSV](2026-12-24-r02-after.csv)、[热点写入 CSV](2026-12-24-r02-writehot.csv)：4～64 region 热点读吞吐 +80%～93%、读盘 0.70～0.77 → 0.27～0.30 块；线程数 131 → 5、空闲 CPU 142.6 ms → 0.01 ms；16 region 热点写写放大 1.83 → 1.03（写盘 -44%），并实测出双水位与 64 region 冷表占低水位的边界 |

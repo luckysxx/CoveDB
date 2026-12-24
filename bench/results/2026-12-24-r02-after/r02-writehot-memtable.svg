@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="390" viewBox="0 0 920 390" style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif;">
+<rect x="0.5" y="0.5" width="919.0" height="389.0" rx="10" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/>
+<text x="24" y="30" font-size="16" font-weight="700" fill="#111827">R02 memtable 全局额度对比：热点写入（writehot，64 MB 总额度）</text>
+<text x="24" y="50" font-size="12" fill="#4b5563">同版本对比：90% 写入落前 10% key；4/16 region 显著降写放大，64 region 暴露冷表占低水位边界</text>
+<text x="790.0" y="30" font-size="12" fill="#111827">全局额度（split）</text>
+<line x1="762.0" y1="26" x2="784.0" y2="26" stroke="#2563eb" stroke-width="2.5"/>
+<circle cx="773.0" cy="26" r="3.5" fill="#ffffff" stroke="#2563eb" stroke-width="2"/>
+<text x="590.4" y="30" font-size="12" fill="#111827">静态平分（split-static）</text>
+<line x1="562.4" y1="26" x2="584.4" y2="26" stroke="#d9534f" stroke-width="2.5" stroke-dasharray="6,4"/>
+<circle cx="573.4" cy="26" r="3.5" fill="#ffffff" stroke="#d9534f" stroke-width="2"/>
+<line x1="24" y1="64" x2="896.0" y2="64" stroke="#f3f4f6" stroke-width="1"/>
+<text x="233.5" y="106.0" text-anchor="middle" font-size="14" font-weight="600" fill="#111827">写放大（越低越好）</text>
+<line x1="80.0" y1="328.0" x2="423.0" y2="328.0" stroke="#6b7280" stroke-width="1"/>
+<text x="72.0" y="332.0" text-anchor="end" font-size="11" fill="#4b5563">0.00</text>
+<line x1="80.0" y1="277.5" x2="423.0" y2="277.5" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="72.0" y="281.5" text-anchor="end" font-size="11" fill="#4b5563">0.65</text>
+<line x1="80.0" y1="227.0" x2="423.0" y2="227.0" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="72.0" y="231.0" text-anchor="end" font-size="11" fill="#4b5563">1.30</text>
+<line x1="80.0" y1="176.5" x2="423.0" y2="176.5" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="72.0" y="180.5" text-anchor="end" font-size="11" fill="#4b5563">1.95</text>
+<line x1="80.0" y1="126.0" x2="423.0" y2="126.0" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="72.0" y="130.0" text-anchor="end" font-size="11" fill="#4b5563">2.60</text>
+<line x1="80.0" y1="126.0" x2="80.0" y2="328.0" stroke="#6b7280" stroke-width="1"/>
+<text x="32.0" y="227.0" text-anchor="middle" font-size="11" fill="#4b5563" transform="rotate(-90 32.0 227.0)">写放大倍数</text>
+<line x1="107.4" y1="328.0" x2="107.4" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="107.4" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">1</text>
+<line x1="203.5" y1="328.0" x2="203.5" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="203.5" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">4</text>
+<line x1="299.5" y1="328.0" x2="299.5" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="299.5" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">16</text>
+<line x1="395.6" y1="328.0" x2="395.6" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="395.6" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">64</text>
+<text x="251.5" y="368.0" text-anchor="middle" font-size="11" fill="#4b5563">region 数</text>
+<polyline fill="none" stroke="#d9534f" stroke-width="2.4" stroke-dasharray="6,4" points="107.4,288.5 203.5,233.2 299.5,185.9 395.6,168.7"/>
+<circle cx="107.4" cy="288.5" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="107.4" y="279.5" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">0.51</text>
+<circle cx="203.5" cy="233.2" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="203.5" y="224.2" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">1.22</text>
+<line x1="299.5" y1="181.2" x2="299.5" y2="188.8" stroke="#d9534f" stroke-width="1.2" opacity="0.55"/>
+<circle cx="299.5" cy="185.9" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="299.5" y="176.9" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">1.83</text>
+<circle cx="395.6" cy="168.7" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="395.6" y="184.7" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">2.05</text>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.4" points="107.4,253.2 203.5,250.5 299.5,248.1 395.6,157.7"/>
+<circle cx="107.4" cy="253.2" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="107.4" y="244.2" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">0.96</text>
+<circle cx="203.5" cy="250.5" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="203.5" y="266.5" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">1.00</text>
+<circle cx="299.5" cy="248.1" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="299.5" y="239.1" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">1.03</text>
+<line x1="395.6" y1="151.3" x2="395.6" y2="167.7" stroke="#2563eb" stroke-width="1.2" opacity="0.55"/>
+<circle cx="395.6" cy="157.7" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="395.6" y="148.7" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">2.19</text>
+<text x="685.5" y="106.0" text-anchor="middle" font-size="14" font-weight="600" fill="#111827">磁盘总写入量（越低越好）</text>
+<line x1="532.0" y1="328.0" x2="875.0" y2="328.0" stroke="#6b7280" stroke-width="1"/>
+<text x="524.0" y="332.0" text-anchor="end" font-size="11" fill="#4b5563">0</text>
+<line x1="532.0" y1="277.5" x2="875.0" y2="277.5" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="524.0" y="281.5" text-anchor="end" font-size="11" fill="#4b5563">150</text>
+<line x1="532.0" y1="227.0" x2="875.0" y2="227.0" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="524.0" y="231.0" text-anchor="end" font-size="11" fill="#4b5563">300</text>
+<line x1="532.0" y1="176.5" x2="875.0" y2="176.5" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="524.0" y="180.5" text-anchor="end" font-size="11" fill="#4b5563">450</text>
+<line x1="532.0" y1="126.0" x2="875.0" y2="126.0" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="524.0" y="130.0" text-anchor="end" font-size="11" fill="#4b5563">600</text>
+<line x1="532.0" y1="126.0" x2="532.0" y2="328.0" stroke="#6b7280" stroke-width="1"/>
+<text x="484.0" y="227.0" text-anchor="middle" font-size="11" fill="#4b5563" transform="rotate(-90 484.0 227.0)">MB（10^6 字节）</text>
+<line x1="559.4" y1="328.0" x2="559.4" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="559.4" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">1</text>
+<line x1="655.5" y1="328.0" x2="655.5" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="655.5" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">4</text>
+<line x1="751.5" y1="328.0" x2="751.5" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="751.5" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">16</text>
+<line x1="847.6" y1="328.0" x2="847.6" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="847.6" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">64</text>
+<text x="703.5" y="368.0" text-anchor="middle" font-size="11" fill="#4b5563">region 数</text>
+<polyline fill="none" stroke="#d9534f" stroke-width="2.4" stroke-dasharray="6,4" points="559.4,288.3 655.5,232.7 751.5,185.1 847.6,167.9"/>
+<circle cx="559.4" cy="288.3" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="559.4" y="279.3" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">118</text>
+<circle cx="655.5" cy="232.7" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="655.5" y="223.7" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">283</text>
+<line x1="751.5" y1="180.4" x2="751.5" y2="188.0" stroke="#d9534f" stroke-width="1.2" opacity="0.55"/>
+<circle cx="751.5" cy="185.1" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="751.5" y="176.1" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">424</text>
+<circle cx="847.6" cy="167.9" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="847.6" y="183.9" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">476</text>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.4" points="559.4,252.8 655.5,250.1 751.5,247.7 847.6,156.7"/>
+<circle cx="559.4" cy="252.8" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="559.4" y="243.8" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">223</text>
+<circle cx="655.5" cy="250.1" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="655.5" y="266.1" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">231</text>
+<circle cx="751.5" cy="247.7" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="751.5" y="238.7" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">239</text>
+<line x1="847.6" y1="150.3" x2="847.6" y2="166.9" stroke="#2563eb" stroke-width="1.2" opacity="0.55"/>
+<circle cx="847.6" cy="156.7" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="847.6" y="147.7" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">509</text>
+</svg>

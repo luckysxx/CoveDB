@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="390" viewBox="0 0 920 390" style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif;">
+<rect x="0.5" y="0.5" width="919.0" height="389.0" rx="10" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/>
+<text x="24" y="30" font-size="16" font-weight="700" fill="#111827">R02 共享线程池与事件唤醒对比：空闲 5 秒（idle）</text>
+<text x="24" y="50" font-size="12" fill="#4b5563">去掉每 region 独立 50 ms 轮询线程后，线程数恒定为 5、空闲 CPU 接近 0</text>
+<text x="750.8" y="30" font-size="12" fill="#111827">R02 之后（共享 1+1 池）</text>
+<line x1="722.8" y1="26" x2="744.8" y2="26" stroke="#2563eb" stroke-width="2.5"/>
+<circle cx="733.8" cy="26" r="3.5" fill="#ffffff" stroke="#2563eb" stroke-width="2"/>
+<text x="525.6" y="30" font-size="12" fill="#111827">R02 之前（每 region 2 线程）</text>
+<line x1="497.6" y1="26" x2="519.6" y2="26" stroke="#d9534f" stroke-width="2.5" stroke-dasharray="6,4"/>
+<circle cx="508.6" cy="26" r="3.5" fill="#ffffff" stroke="#d9534f" stroke-width="2"/>
+<line x1="24" y1="64" x2="896.0" y2="64" stroke="#f3f4f6" stroke-width="1"/>
+<text x="233.5" y="106.0" text-anchor="middle" font-size="14" font-weight="600" fill="#111827">进程线程数（越低越省）</text>
+<line x1="80.0" y1="328.0" x2="423.0" y2="328.0" stroke="#6b7280" stroke-width="1"/>
+<text x="72.0" y="332.0" text-anchor="end" font-size="11" fill="#4b5563">0</text>
+<line x1="80.0" y1="277.5" x2="423.0" y2="277.5" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="72.0" y="281.5" text-anchor="end" font-size="11" fill="#4b5563">40</text>
+<line x1="80.0" y1="227.0" x2="423.0" y2="227.0" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="72.0" y="231.0" text-anchor="end" font-size="11" fill="#4b5563">80</text>
+<line x1="80.0" y1="176.5" x2="423.0" y2="176.5" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="72.0" y="180.5" text-anchor="end" font-size="11" fill="#4b5563">120</text>
+<line x1="80.0" y1="126.0" x2="423.0" y2="126.0" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="72.0" y="130.0" text-anchor="end" font-size="11" fill="#4b5563">160</text>
+<line x1="80.0" y1="126.0" x2="80.0" y2="328.0" stroke="#6b7280" stroke-width="1"/>
+<text x="32.0" y="227.0" text-anchor="middle" font-size="11" fill="#4b5563" transform="rotate(-90 32.0 227.0)">线程数</text>
+<line x1="107.4" y1="328.0" x2="107.4" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="107.4" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">1</text>
+<line x1="203.5" y1="328.0" x2="203.5" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="203.5" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">4</text>
+<line x1="299.5" y1="328.0" x2="299.5" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="299.5" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">16</text>
+<line x1="395.6" y1="328.0" x2="395.6" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="395.6" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">64</text>
+<text x="251.5" y="368.0" text-anchor="middle" font-size="11" fill="#4b5563">region 数</text>
+<polyline fill="none" stroke="#d9534f" stroke-width="2.4" stroke-dasharray="6,4" points="107.4,321.7 203.5,314.1 299.5,283.8 395.6,162.6"/>
+<circle cx="107.4" cy="321.7" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="96.4" y="312.7" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">5</text>
+<circle cx="203.5" cy="314.1" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="203.5" y="291.1" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">11</text>
+<circle cx="299.5" cy="283.8" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="299.5" y="274.8" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">35</text>
+<circle cx="395.6" cy="162.6" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="395.6" y="153.6" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">131</text>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.4" points="107.4,321.7 203.5,321.7 299.5,321.7 395.6,321.7"/>
+<circle cx="107.4" cy="321.7" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="118.4" y="312.7" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">5</text>
+<circle cx="203.5" cy="321.7" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="203.5" y="312.7" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">5</text>
+<circle cx="299.5" cy="321.7" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="299.5" y="312.7" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">5</text>
+<circle cx="395.6" cy="321.7" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="395.6" y="312.7" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">5</text>
+<text x="685.5" y="106.0" text-anchor="middle" font-size="14" font-weight="600" fill="#111827">空闲 5 秒 CPU 时间（越低越好）</text>
+<line x1="532.0" y1="328.0" x2="875.0" y2="328.0" stroke="#6b7280" stroke-width="1"/>
+<text x="524.0" y="332.0" text-anchor="end" font-size="11" fill="#4b5563">0.0</text>
+<line x1="532.0" y1="277.5" x2="875.0" y2="277.5" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="524.0" y="281.5" text-anchor="end" font-size="11" fill="#4b5563">40.0</text>
+<line x1="532.0" y1="227.0" x2="875.0" y2="227.0" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="524.0" y="231.0" text-anchor="end" font-size="11" fill="#4b5563">80.0</text>
+<line x1="532.0" y1="176.5" x2="875.0" y2="176.5" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="524.0" y="180.5" text-anchor="end" font-size="11" fill="#4b5563">120.0</text>
+<line x1="532.0" y1="126.0" x2="875.0" y2="126.0" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="524.0" y="130.0" text-anchor="end" font-size="11" fill="#4b5563">160.0</text>
+<line x1="532.0" y1="126.0" x2="532.0" y2="328.0" stroke="#6b7280" stroke-width="1"/>
+<text x="484.0" y="227.0" text-anchor="middle" font-size="11" fill="#4b5563" transform="rotate(-90 484.0 227.0)">毫秒 (ms)</text>
+<line x1="559.4" y1="328.0" x2="559.4" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="559.4" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">1</text>
+<line x1="655.5" y1="328.0" x2="655.5" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="655.5" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">4</text>
+<line x1="751.5" y1="328.0" x2="751.5" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="751.5" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">16</text>
+<line x1="847.6" y1="328.0" x2="847.6" y2="333.0" stroke="#6b7280" stroke-width="1"/>
+<text x="847.6" y="348.0" text-anchor="middle" font-size="11" fill="#4b5563">64</text>
+<text x="703.5" y="368.0" text-anchor="middle" font-size="11" fill="#4b5563">region 数</text>
+<polyline fill="none" stroke="#d9534f" stroke-width="2.4" stroke-dasharray="6,4" points="559.4,319.6 655.5,310.5 751.5,279.4 847.6,147.9"/>
+<circle cx="559.4" cy="319.6" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="559.4" y="296.6" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">6.6</text>
+<line x1="655.5" y1="310.5" x2="655.5" y2="312.6" stroke="#d9534f" stroke-width="1.2" opacity="0.55"/>
+<circle cx="655.5" cy="310.5" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="655.5" y="301.5" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">13.9</text>
+<line x1="751.5" y1="279.2" x2="751.5" y2="282.1" stroke="#d9534f" stroke-width="1.2" opacity="0.55"/>
+<circle cx="751.5" cy="279.4" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="751.5" y="270.4" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">38.5</text>
+<line x1="847.6" y1="136.7" x2="847.6" y2="165.7" stroke="#d9534f" stroke-width="1.2" opacity="0.55"/>
+<circle cx="847.6" cy="147.9" r="4.2" fill="#ffffff" stroke="#d9534f" stroke-width="2.2"/>
+<text x="847.6" y="138.9" text-anchor="middle" font-size="11" font-weight="600" fill="#d9534f">142.6</text>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.4" points="559.4,328.0 655.5,328.0 751.5,328.0 847.6,328.0"/>
+<circle cx="559.4" cy="328.0" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="559.4" y="319.0" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">0.0</text>
+<circle cx="655.5" cy="328.0" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="655.5" y="319.0" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">0.0</text>
+<circle cx="751.5" cy="328.0" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="751.5" y="319.0" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">0.0</text>
+<circle cx="847.6" cy="328.0" r="4.2" fill="#ffffff" stroke="#2563eb" stroke-width="2.2"/>
+<text x="847.6" y="319.0" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">0.0</text>
+</svg>
